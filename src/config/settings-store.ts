@@ -45,7 +45,7 @@ export function createDefaultSettings(): DouyinSettings {
       windows: ['09:00-23:00'],
       weekendAllDay: false,
       intervalMinutes: 60,
-      videosPerRun: 8,
+      videosPerRun: null,
       dailyMaxMinutes: 10,
       dailyMaxRequests: 30,
       dailyMaxVideos: 30,
@@ -212,10 +212,12 @@ export class SettingsStore {
         patch.schedule?.intervalMinutes !== undefined
           ? clampInt(patch.schedule.intervalMinutes, base.schedule.intervalMinutes, 15, 720)
           : base.schedule.intervalMinutes,
-      videosPerRun:
-        patch.schedule?.videosPerRun !== undefined
-          ? clampInt(patch.schedule.videosPerRun, base.schedule.videosPerRun, 1, 40)
-          : base.schedule.videosPerRun,
+      videosPerRun: parseNullablePositiveInt(
+        patch.schedule?.videosPerRun,
+        base.schedule.videosPerRun,
+        '单轮最多浏览条数',
+        200,
+      ),
       dailyMaxMinutes: parseNullablePositiveInt(
         patch.schedule?.dailyMaxMinutes,
         base.schedule.dailyMaxMinutes,

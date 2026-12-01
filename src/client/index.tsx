@@ -300,7 +300,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
     windowsText: '09:00-23:00',
     weekendAllDay: false,
     intervalMinutes: '60',
-    videosPerRun: '8',
+    videosPerRun: '',
     dailyMaxMinutes: '10',
     dailyMaxRequests: '30',
     dailyMaxVideos: '30',
@@ -353,7 +353,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
           windowsText: s.schedule.windows.join('\n'),
           weekendAllDay: s.schedule.weekendAllDay,
           intervalMinutes: String(s.schedule.intervalMinutes),
-          videosPerRun: String(s.schedule.videosPerRun),
+          videosPerRun: s.schedule.videosPerRun === null ? '' : String(s.schedule.videosPerRun),
           dailyMaxMinutes: s.schedule.dailyMaxMinutes === null ? '' : String(s.schedule.dailyMaxMinutes),
           dailyMaxRequests: s.schedule.dailyMaxRequests === null ? '' : String(s.schedule.dailyMaxRequests),
           dailyMaxVideos: s.schedule.dailyMaxVideos === null ? '' : String(s.schedule.dailyMaxVideos),
@@ -461,6 +461,9 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
             : '模型未选择'}
         </span>
       </div>
+      {!state?.watch.running && state?.watch.lastRun?.stopReason && (
+        <p style={styles.muted}>上次观看结束原因：{state.watch.lastRun.stopReason}</p>
+      )}
 
       <div style={styles.row}>
         <ActionButton label="刷新状态" onClick={() => void refresh(false)} disabled={Boolean(busyKey)} />
@@ -690,11 +693,12 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 />
               </label>
               <label style={styles.col}>
-                <span>单轮最多浏览条数</span>
+                <span>单轮最多浏览条数（留空持续刷到日上限）</span>
                 <input
                   type="number"
                   min={1}
-                  max={40}
+                  max={200}
+                  placeholder="不限（按日上限）"
                   style={styles.input}
                   value={watchForm.videosPerRun}
                   onChange={(e) => setWatchForm((p) => ({ ...p, videosPerRun: e.target.value }))}
@@ -759,7 +763,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                           windows: splitLines(watchForm.windowsText),
                           weekendAllDay: watchForm.weekendAllDay,
                           intervalMinutes: Number(watchForm.intervalMinutes || 60),
-                          videosPerRun: Number(watchForm.videosPerRun || 8),
+                          videosPerRun: watchForm.videosPerRun.trim() === '' ? null : Number(watchForm.videosPerRun),
                           dailyMaxMinutes: watchForm.dailyMaxMinutes.trim() === '' ? null : Number(watchForm.dailyMaxMinutes),
                           dailyMaxRequests: watchForm.dailyMaxRequests.trim() === '' ? null : Number(watchForm.dailyMaxRequests),
                           dailyMaxVideos: watchForm.dailyMaxVideos.trim() === '' ? null : Number(watchForm.dailyMaxVideos),

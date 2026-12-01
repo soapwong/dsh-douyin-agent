@@ -435,10 +435,15 @@ export class DouyinSession implements DouyinBrowserAdapter {
           activeContainer?.querySelector('[data-e2e="video-player-collect"],[data-e2e="feed-collect-icon"]')?.textContent,
         );
 
+        const rawTitle = clean(titleEl?.textContent)
+          .replace(/相关搜索[：:].*$/g, '')
+          .replace(/(?:……|\.{2,3})?\s*(?:展开|收起)\s*$/g, '')
+          .trim();
+
         video = {
           id,
           url: id ? `https://www.douyin.com/video/${id}` : null,
-          title: clean(titleEl?.textContent).slice(0, 1000) || null,
+          title: rawTitle.slice(0, 1000) || null,
           author: authorRaw || null,
           authorUrl: authorLink?.href || null,
           src: activeVideoEl.currentSrc || activeVideoEl.src || '',
@@ -717,18 +722,34 @@ export class DouyinSession implements DouyinBrowserAdapter {
 
     if (state.pageKind === 'video') {
       const canvasResult = await page.evaluate(() => {
-        const videos = [...document.querySelectorAll('video')]
-          .filter((v) => {
-            const r = v.getBoundingClientRect();
-            return r.width >= 100 && r.height >= 100 && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0;
-          })
-          .sort((a, b) => {
-            const ra = a.getBoundingClientRect();
-            const rb = b.getBoundingClientRect();
-            return rb.width * rb.height - ra.width * ra.height;
-          });
-        const video = videos[0];
-        if (!video) return { ok: false, reason: 'no-video', clip: null };
+        const visibleArea = (el: Element): number => {
+          const r = el.getBoundingClientRect();
+          const s = getComputedStyle(el);
+          if (s.display === 'none' || s.visibility === 'hidden') return 0;
+          for (let node: Element | null = el; node; node = node.parentElement) {
+            if (Number(getComputedStyle(node).opacity) === 0) return 0;
+          }
+          const w = Math.max(0, Math.min(innerWidth, r.right) - Math.max(0, r.left));
+          const h = Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top));
+          return w * h;
+        };
+
+        const activeRoot = [...document.querySelectorAll('[data-e2e="feed-active-video"], [data-e2e="video-detail"]')]
+          .filter((el) => visibleArea(el) >= 40_000)
+          .sort((a, b) => visibleArea(b) - visibleArea(a))[0];
+
+        const pool = activeRoot
+          ? [...activeRoot.querySelectorAll('video')]
+          : [...document.querySelectorAll('video')];
+
+        const videos = pool
+          .filter((v) => !v.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]'))
+          .map((v) => ({ v, area: visibleArea(v) }))
+          .filter(({ v, area }) => area >= 40_000 && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0)
+          .sort((a, b) => b.area - a.area);
+
+        const video = videos[0]?.v;
+        if (!video) return { ok: false, reason: 'no-visible-video', clip: null };
 
         const r = video.getBoundingClientRect();
         const x = Math.max(0, Math.floor(r.left));
@@ -953,6 +974,11 @@ export class DouyinSession implements DouyinBrowserAdapter {
           if (afterSig && afterSig !== beforeSig) {
             if (this.settingsStore.get().switches.silentWatch) {
               await this.syncMuteOnPage(page, true);
+            }
+            // Wait briefly for the newly switched video's first frame to decode so canvas never sees a blank/stale frame
+            if (latest.pageKind === 'video' && (latest.video?.readyState ?? 0) < 2) {
+              await sleep(600, signal);
+              latest = await this.inspectPage(page);
             }
             return { changed: true, state: latest };
           }

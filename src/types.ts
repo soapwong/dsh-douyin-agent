@@ -57,8 +57,8 @@ export interface WatchSchedulePolicy {
   weekendAllDay: boolean;
   /** 自动调度轮询间隔（分钟，15–720） */
   intervalMinutes: number;
-  /** 单轮最多浏览作品数（1–40） */
-  videosPerRun: number;
+  /** 单轮最多浏览作品数（1–200，null 表示不限单轮条数、按每日上限持续观看） */
+  videosPerRun: number | null;
   /** 每日观看时长上限（分钟，null 表示不限） */
   dailyMaxMinutes: number | null;
   /** 每日模型请求上限（次，null 表示不限） */

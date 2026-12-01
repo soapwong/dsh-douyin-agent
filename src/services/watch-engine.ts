@@ -201,7 +201,12 @@ export class WatchEngine {
     this.currentRun = run;
     this.blockedReason = '';
 
-    const targetVideos = Math.max(1, Math.min(40, options.maxVideos ?? settings.schedule.videosPerRun));
+    const targetVideos =
+      options.maxVideos !== undefined
+        ? Math.max(1, Math.min(200, options.maxVideos))
+        : settings.schedule.videosPerRun !== null
+          ? Math.max(1, Math.min(200, settings.schedule.videosPerRun))
+          : 200;
     const today = shanghaiDateString();
 
     try {
