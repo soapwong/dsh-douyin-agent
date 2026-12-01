@@ -75,7 +75,7 @@ export interface DouyinBrowserAdapter {
     state: DouyinPageState;
     frames: CapturedFrame[];
   }>;
-  readComments(options?: { maxCount?: number; signal?: AbortSignal }): Promise<{
+  readComments(options?: { maxCount?: number; closeAfter?: boolean; signal?: AbortSignal }): Promise<{
     videoId: string | null;
     gate: GateStatus;
     comments: DouyinComment[];
@@ -665,9 +665,25 @@ export class DouyinSession implements DouyinBrowserAdapter {
   private async ensureRecommendPlayer(page: Page, signal?: AbortSignal): Promise<DouyinPageState> {
     let state = await this.inspectPage(page);
     if (state.gate.loginRequired || state.gate.verificationRequired) return state;
-    if (state.pageKind === 'video' || state.pageKind === 'image-post') return state;
 
-    // Navigate explicitly to Douyin recommend feed if on jingxuan grid, profile, search, or blank page
+    const isFeedPath = (() => {
+      try {
+        const u = new URL(state.url);
+        return (
+          u.origin === 'https://www.douyin.com' &&
+          ['/', '/recommend', '/recommend/'].includes(u.pathname) &&
+          !u.searchParams.get('modal_id')
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    if (isFeedPath && (state.pageKind === 'video' || state.pageKind === 'image-post')) {
+      return state;
+    }
+
+    // Navigate explicitly to Douyin recommend feed if on /video/<id> detail page, jingxuan grid, profile, or search
     await page.goto(DOUYIN_RECOMMEND_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     await sleep(2200, signal);
     state = await this.inspectPage(page);
@@ -690,11 +706,15 @@ export class DouyinSession implements DouyinBrowserAdapter {
   }
 
   /**
-   * Zero-flicker frame capture:
-   * 1) For <video>, draw directly onto an offscreen <canvas> inside the page (no scrolling, no GPU overlay flash!).
-   * 2) If cross-origin tainted or non-video page, fall back to raw CDP Page.captureScreenshot (no Playwright scroll/clip mutation).
+   * Zero-flicker frame capture with black-frame detection:
+   * 1) For <video>, draw onto an offscreen <canvas> and verify sampled pixels are not all-black
+   *    (Windows Edge hardware-decoded MSE videos can return a black buffer on drawImage without throwing).
+   * 2) If black, CORS-tainted, or non-video, capture via raw CDP Page.captureScreenshot clipped to the
+   *    visible video viewport (fromSurface: true, no scroll/layout mutation, zero flicker).
    */
   private async captureFrameFlickerFree(page: Page, state: DouyinPageState): Promise<string | null> {
+    let videoClip: { x: number; y: number; width: number; height: number } | null = null;
+
     if (state.pageKind === 'video') {
       const canvasResult = await page.evaluate(() => {
         const videos = [...document.querySelectorAll('video')]
@@ -708,37 +728,69 @@ export class DouyinSession implements DouyinBrowserAdapter {
             return rb.width * rb.height - ra.width * ra.height;
           });
         const video = videos[0];
-        if (!video) return { ok: false, reason: 'no-video' };
+        if (!video) return { ok: false, reason: 'no-video', clip: null };
+
+        const r = video.getBoundingClientRect();
+        const x = Math.max(0, Math.floor(r.left));
+        const y = Math.max(0, Math.floor(r.top));
+        const width = Math.max(0, Math.floor(Math.min(innerWidth, r.right) - x));
+        const height = Math.max(0, Math.floor(Math.min(innerHeight, r.bottom) - y));
+        const clip = width >= 60 && height >= 60 ? { x, y, width, height } : null;
+
         const maxSide = 720;
         const ratio = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(2, Math.floor(video.videoWidth * ratio));
         canvas.height = Math.max(2, Math.floor(video.videoHeight * ratio));
         try {
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return { ok: false, reason: 'no-ctx' };
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return { ok: false, reason: 'no-ctx', clip };
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+          // Sample a 5x5 grid of pixels to detect hardware-decoder black frames
+          const sample = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let nonBlack = 0;
+          let totalChecked = 0;
+          for (let gy = 1; gy <= 5; gy++) {
+            const py = Math.min(canvas.height - 1, Math.floor((canvas.height * gy) / 6));
+            for (let gx = 1; gx <= 5; gx++) {
+              const px = Math.min(canvas.width - 1, Math.floor((canvas.width * gx) / 6));
+              const offset = (py * canvas.width + px) * 4;
+              const rVal = sample[offset] ?? 0;
+              const gVal = sample[offset + 1] ?? 0;
+              const bVal = sample[offset + 2] ?? 0;
+              totalChecked += 1;
+              if (rVal + gVal + bVal > 24) nonBlack += 1;
+            }
+          }
+          if (totalChecked > 0 && nonBlack <= 1) {
+            return { ok: false, reason: 'black-frame', clip };
+          }
+
           const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-          if (!dataUrl.startsWith('data:image/jpeg;base64,')) return { ok: false, reason: 'bad-encode' };
-          return { ok: true, data: dataUrl.slice('data:image/jpeg;base64,'.length) };
+          if (!dataUrl.startsWith('data:image/jpeg;base64,')) return { ok: false, reason: 'bad-encode', clip };
+          return { ok: true, data: dataUrl.slice('data:image/jpeg;base64,'.length), clip };
         } catch (err) {
-          return { ok: false, reason: (err as Error)?.name || 'canvas-error' };
+          return { ok: false, reason: (err as Error)?.name || 'canvas-error', clip };
         } finally {
           canvas.width = 0;
           canvas.height = 0;
         }
       });
+
+      videoClip = canvasResult.clip;
       if (canvasResult.ok && typeof canvasResult.data === 'string' && canvasResult.data.length > 0) {
         return canvasResult.data;
       }
     }
 
-    // Fallback: direct CDP Page.captureScreenshot (never mutates scroll or animations)
+    // Fallback: direct CDP Page.captureScreenshot (captures real GPU video surface without scrolling/flicker)
     try {
       const cdp = await this.getCdpSession(page);
       const res = await cdp.send('Page.captureScreenshot', {
         format: 'jpeg',
-        quality: 70,
+        quality: 72,
+        ...(videoClip ? { clip: { ...videoClip, scale: 1 } } : {}),
         captureBeyondViewport: false,
         fromSurface: true,
       });
@@ -747,6 +799,45 @@ export class DouyinSession implements DouyinBrowserAdapter {
       const buf = await page.screenshot({ type: 'jpeg', quality: 70, animations: 'allow' });
       return buf.toString('base64');
     }
+  }
+
+  private async closeCommentDrawerIfOpen(page: Page, signal?: AbortSignal): Promise<void> {
+    const isOpen = await page
+      .evaluate(() => {
+        const list = document.querySelector('[data-e2e="comment-list"]');
+        if (!list) return false;
+        const r = list.getBoundingClientRect();
+        const s = getComputedStyle(list);
+        return r.width > 40 && r.height > 40 && s.display !== 'none' && s.visibility !== 'hidden';
+      })
+      .catch(() => false);
+    if (!isOpen) return;
+
+    const closedByBtn = await page
+      .evaluate(() => {
+        const selectors = [
+          '#videoSideBar [class*="close"]',
+          '[data-e2e="comment-close-btn"]',
+          '.comment-mainContent [class*="close"]',
+          '[aria-label="关闭"]',
+        ];
+        for (const sel of selectors) {
+          for (const el of document.querySelectorAll<HTMLElement>(sel)) {
+            const r = el.getBoundingClientRect();
+            if (r.width >= 10 && r.height >= 10 && r.right > 0 && r.left < innerWidth) {
+              el.click();
+              return true;
+            }
+          }
+        }
+        return false;
+      })
+      .catch(() => false);
+
+    if (!closedByBtn) {
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+    await sleep(350, signal);
   }
 
   async openBrowser(signal?: AbortSignal, options: { focus?: boolean; ensureRecommend?: boolean } = {}) {
@@ -838,6 +929,9 @@ export class DouyinSession implements DouyinBrowserAdapter {
   private async switchVideo(direction: 'next' | 'prev', signal?: AbortSignal) {
     return this.withLock(async () => {
       const page = await this.ensurePage(signal);
+      // Close comment drawer first so mouse wheel & arrow buttons hit the video player, not the comment panel!
+      await this.closeCommentDrawerIfOpen(page, signal);
+
       const before = await this.inspectPage(page);
       const beforeSig = workSignature(before);
       const beforeId = before.video?.id ?? before.imagePost?.id ?? before.liveRoomId ?? null;
@@ -846,24 +940,56 @@ export class DouyinSession implements DouyinBrowserAdapter {
         return { changed: false, previousId: beforeId, currentId: beforeId, state: before };
       }
 
-      const verifyChanged = async (): Promise<{ changed: boolean; state: DouyinPageState }> => {
-        await sleep(1100, signal);
-        if (this.settingsStore.get().switches.silentWatch) {
-          await this.syncMuteOnPage(page, true);
+      const pollUntilChanged = async (maxWaitMs = 3200): Promise<{ changed: boolean; state: DouyinPageState }> => {
+        const deadline = Date.now() + maxWaitMs;
+        let latest = before;
+        while (Date.now() < deadline) {
+          await sleep(320, signal);
+          latest = await this.inspectPage(page);
+          if (latest.gate.loginRequired || latest.gate.verificationRequired) {
+            return { changed: false, state: latest };
+          }
+          const afterSig = workSignature(latest);
+          if (afterSig && afterSig !== beforeSig) {
+            if (this.settingsStore.get().switches.silentWatch) {
+              await this.syncMuteOnPage(page, true);
+            }
+            return { changed: true, state: latest };
+          }
         }
-        const after = await this.inspectPage(page);
-        const afterSig = workSignature(after);
-        return {
-          changed: Boolean(afterSig && afterSig !== beforeSig),
-          state: after,
-        };
+        return { changed: false, state: latest };
       };
 
-      // Strategy 1: Native Douyin switch arrow button
-      const arrow = page.locator(`[data-e2e="video-switch-${direction}-arrow"]`).first();
-      if ((await arrow.count()) > 0 && (await arrow.isVisible().catch(() => false))) {
-        await arrow.click({ timeout: 2_500 }).catch(() => {});
-        const check1 = await verifyChanged();
+      // Strategy 1: Find the truly visible, hit-testable native Douyin switch arrow
+      const arrowPoint = await page.evaluate((dir) => {
+        const nodes = [...document.querySelectorAll<HTMLElement>(`[data-e2e="video-switch-${dir}-arrow"]`)];
+        for (const node of nodes) {
+          const r = node.getBoundingClientRect();
+          const s = getComputedStyle(node);
+          if (
+            r.width < 2 ||
+            r.height < 2 ||
+            s.display === 'none' ||
+            s.visibility === 'hidden' ||
+            Number(s.opacity) === 0 ||
+            node.closest('[data-e2e="im-dialog"], [aria-hidden="true"]')
+          ) {
+            continue;
+          }
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          if (cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) continue;
+          const hit = document.elementFromPoint(cx, cy);
+          if (hit && (hit === node || node.contains(hit))) {
+            return { x: Math.round(cx), y: Math.round(cy) };
+          }
+        }
+        return null;
+      }, direction);
+
+      if (arrowPoint) {
+        await page.mouse.click(arrowPoint.x, arrowPoint.y);
+        const check1 = await pollUntilChanged(3200);
         if (check1.changed) {
           return {
             changed: true,
@@ -874,17 +1000,29 @@ export class DouyinSession implements DouyinBrowserAdapter {
         }
       }
 
-      // Strategy 2: Mouse wheel over the center of the video viewport (most reliable on Douyin web)
-      const box = await page.evaluate(() => {
-        const el =
-          document.querySelector('[data-e2e="feed-active-video"], [data-e2e="player-container"], video') ||
-          document.body;
-        const r = el.getBoundingClientRect();
-        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      // Strategy 2: Mouse wheel over the center of the largest visible <video> (verified not over comments/IM)
+      const videoPoint = await page.evaluate(() => {
+        const videos = [...document.querySelectorAll('video')]
+          .map((v) => {
+            const r = v.getBoundingClientRect();
+            const left = Math.max(0, r.left);
+            const top = Math.max(0, r.top);
+            const right = Math.min(innerWidth, r.right);
+            const bottom = Math.min(innerHeight, r.bottom);
+            return { left, top, width: right - left, height: bottom - top };
+          })
+          .filter((b) => b.width > 120 && b.height > 120)
+          .sort((a, b) => b.width * b.height - a.width * a.height);
+        const best = videos[0];
+        if (!best) return { x: Math.round(innerWidth * 0.4), y: Math.round(innerHeight * 0.5) };
+        const x = Math.round(best.left + best.width * 0.45);
+        const y = Math.round(best.top + best.height * 0.5);
+        return { x, y };
       });
-      await page.mouse.move(Math.max(100, box.x), Math.max(100, box.y));
-      await page.mouse.wheel(0, direction === 'next' ? 650 : -650);
-      const check2 = await verifyChanged();
+
+      await page.mouse.move(videoPoint.x, videoPoint.y);
+      await page.mouse.wheel(0, direction === 'next' ? 750 : -750);
+      const check2 = await pollUntilChanged(3200);
       if (check2.changed) {
         return {
           changed: true,
@@ -894,9 +1032,15 @@ export class DouyinSession implements DouyinBrowserAdapter {
         };
       }
 
-      // Strategy 3: Keyboard ArrowDown / ArrowUp
+      // Strategy 3: Keyboard ArrowDown / ArrowUp (ensure body/player focus, not input)
+      await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+          active.blur();
+        }
+      });
       await page.keyboard.press(direction === 'next' ? 'ArrowDown' : 'ArrowUp');
-      const check3 = await verifyChanged();
+      const check3 = await pollUntilChanged(2800);
       return {
         changed: check3.changed,
         previousId: beforeId,
@@ -949,11 +1093,12 @@ export class DouyinSession implements DouyinBrowserAdapter {
 
     return this.withLock(async () => {
       const page = await this.ensurePage(options.signal);
-      if (this.settingsStore.get().switches.silentWatch) {
+      const silent = this.settingsStore.get().switches.silentWatch;
+      if (silent) {
         await this.syncMuteOnPage(page, true);
       }
 
-      const initial = await this.inspectPage(page);
+      let initial = await this.inspectPage(page);
       if (initial.gate.loginRequired || initial.gate.verificationRequired || initial.gate.privateChatVisible) {
         return {
           state: initial,
@@ -962,6 +1107,31 @@ export class DouyinSession implements DouyinBrowserAdapter {
           playbackProgressed: false,
           observationSummary: initial.gate.message || '当前界面受门禁或私信保护，未采集画面。',
         };
+      }
+
+      // If active video is paused (e.g., paused at the end of a previous watch run), resume playback before sampling frames!
+      if (initial.pageKind === 'video' && initial.video?.paused) {
+        await page
+          .evaluate(async (mute) => {
+            const videos = [...document.querySelectorAll('video')]
+              .filter((v) => {
+                const r = v.getBoundingClientRect();
+                return r.width >= 100 && r.height >= 100;
+              })
+              .sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return rb.width * rb.height - ra.width * ra.height;
+              });
+            const v = videos[0];
+            if (v) {
+              v.muted = mute;
+              await v.play().catch(() => {});
+            }
+          }, silent)
+          .catch(() => {});
+        await sleep(550, options.signal);
+        initial = await this.inspectPage(page);
       }
 
       const startTime = initial.video?.time ?? 0;
@@ -1053,7 +1223,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
     }, signal);
   }
 
-  async readComments(options: { maxCount?: number; signal?: AbortSignal } = {}) {
+  async readComments(options: { maxCount?: number; closeAfter?: boolean; signal?: AbortSignal } = {}) {
     const maxCount = Math.max(1, Math.min(40, options.maxCount ?? 15));
     return this.withLock(async () => {
       const page = await this.ensurePage(options.signal);
@@ -1062,12 +1232,14 @@ export class DouyinSession implements DouyinBrowserAdapter {
         return { videoId: state.video?.id ?? null, gate: state.gate, comments: [] };
       }
 
+      let openedHere = false;
       const commentList = page.locator('[data-e2e="comment-list"]').first();
       if ((await commentList.count()) === 0 || !(await commentList.isVisible().catch(() => false))) {
         const icon = page.locator('[data-e2e="feed-active-video"] [data-e2e="feed-comment-icon"], [data-e2e="feed-comment-icon"]').first();
         if ((await icon.count()) > 0 && (await icon.isVisible().catch(() => false))) {
           await icon.click({ timeout: 3_000 }).catch(() => {});
-          await sleep(1200, options.signal);
+          openedHere = true;
+          await sleep(1100, options.signal);
         }
       }
 
@@ -1098,6 +1270,10 @@ export class DouyinSession implements DouyinBrowserAdapter {
         }
         return results;
       }, maxCount);
+
+      if (options.closeAfter && openedHere) {
+        await this.closeCommentDrawerIfOpen(page, options.signal);
+      }
 
       this.lastComments = comments;
       return { videoId: state.video?.id ?? state.imagePost?.id ?? null, gate: state.gate, comments };

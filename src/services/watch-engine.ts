@@ -327,9 +327,9 @@ export class WatchEngine {
             continue;
           }
 
-          // Optional comment reading
+          // Optional comment reading (auto-close comment drawer afterward so feed switching stays unobstructed)
           const comments = settings.watchScope.readComments
-            ? (await this.browser.readComments({ maxCount: settings.watchScope.maxCommentsPerVideo, signal })).comments
+            ? (await this.browser.readComments({ maxCount: settings.watchScope.maxCommentsPerVideo, closeAfter: true, signal })).comments
             : [];
 
           // Model decision (or heuristic if no model configured)

@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-agent",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "DeepSeek Harness 原生抖音（Douyin）自主观看、多模态画面采样、人格兴趣记忆、结构化笔记、每日简报与草稿工坊插件",
   "license": "MIT",
