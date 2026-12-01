@@ -1,7 +1,79 @@
+import { createHash } from 'node:crypto';
 import type { WatchTopicScope } from '../types.js';
 
 export const DOUYIN_ORIGIN = 'https://www.douyin.com';
 export const DOUYIN_RECOMMEND_URL = `${DOUYIN_ORIGIN}/?recommend=1&from_nav=1`;
+
+export interface CapturedAwemeMeta {
+  awemeId: string;
+  desc: string;
+  author: string;
+  durationSec: number | null;
+  likesText: string;
+  commentsText: string;
+  collectsText: string;
+}
+
+export function parseDouyinAwemeFeedPayload(payload: unknown): CapturedAwemeMeta[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const obj = payload as {
+    aweme_list?: unknown[];
+    aweme_detail?: unknown;
+    data?: Array<{ aweme_info?: unknown }>;
+  };
+  const rawList: unknown[] = [];
+  if (Array.isArray(obj.aweme_list)) rawList.push(...obj.aweme_list);
+  if (obj.aweme_detail) rawList.push(obj.aweme_detail);
+  if (Array.isArray(obj.data)) {
+    for (const item of obj.data) {
+      if (item?.aweme_info) rawList.push(item.aweme_info);
+    }
+  }
+
+  const parsed: CapturedAwemeMeta[] = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as {
+      aweme_id?: string | number;
+      desc?: string;
+      author?: { nickname?: string };
+      duration?: number;
+      video?: { duration?: number };
+      statistics?: { digg_count?: number; comment_count?: number; collect_count?: number };
+    };
+    const awemeId = item.aweme_id ? String(item.aweme_id).trim() : '';
+    if (!/^\d{6,32}$/.test(awemeId)) continue;
+    const rawDur = item.duration ?? item.video?.duration;
+    const durationSec =
+      typeof rawDur === 'number' && rawDur > 0 ? (rawDur > 1000 ? Number((rawDur / 1000).toFixed(1)) : rawDur) : null;
+    parsed.push({
+      awemeId,
+      desc: (item.desc || '').replace(/\s+/g, ' ').trim().slice(0, 600),
+      author: (item.author?.nickname || '').replace(/\s+/g, ' ').trim(),
+      durationSec,
+      likesText: item.statistics?.digg_count !== undefined ? String(item.statistics.digg_count) : '',
+      commentsText: item.statistics?.comment_count !== undefined ? String(item.statistics.comment_count) : '',
+      collectsText: item.statistics?.collect_count !== undefined ? String(item.statistics.collect_count) : '',
+    });
+  }
+  return parsed;
+}
+
+export function buildFallbackWorkId(parts: {
+  title?: string | null;
+  author?: string | null;
+  duration?: number | null;
+  src?: string | null;
+}): string {
+  const seed = [
+    (parts.title || '').slice(0, 120),
+    parts.author || '',
+    parts.duration ? Math.round(parts.duration) : '',
+    (parts.src || '').slice(0, 120),
+  ].join('|');
+  const hash = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 14);
+  return `dom_${hash}`;
+}
 
 export function buildDouyinSearchUrl(query: string): string {
   return `${DOUYIN_ORIGIN}/search/${encodeURIComponent(query.trim())}`;

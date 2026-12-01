@@ -6,7 +6,13 @@ import path from 'node:path';
 import { ensureRuntimeDirectories, resolveRuntimePaths } from '../src/config/paths.js';
 import { SettingsStore, validateTimeWindow } from '../src/config/settings-store.js';
 import { isWithinScheduleWindows, UsageLedger } from '../src/config/usage-ledger.js';
-import { extractDouyinWorkId, isValidDouyinWorkUrl, matchesWatchTopicScope } from '../src/browser/douyin-helpers.js';
+import {
+  buildFallbackWorkId,
+  extractDouyinWorkId,
+  isValidDouyinWorkUrl,
+  matchesWatchTopicScope,
+  parseDouyinAwemeFeedPayload,
+} from '../src/browser/douyin-helpers.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -46,6 +52,22 @@ describe('SettingsStore, Schedule & Douyin Helpers', () => {
     assert.equal(isValidDouyinWorkUrl('https://www.douyin.com/video/7412345678901234567'), true);
     assert.equal(isValidDouyinWorkUrl('https://evil.example/video/12345'), false);
     assert.equal(extractDouyinWorkId('https://www.douyin.com/video/7412345678901234567'), '7412345678901234567');
+
+    const awemes = parseDouyinAwemeFeedPayload({
+      aweme_list: [
+        {
+          aweme_id: '7455555555555555555',
+          desc: '极简桌面改造分享 #效率',
+          author: { nickname: '极客小王' },
+          duration: 32500,
+          statistics: { digg_count: 820, comment_count: 45, collect_count: 210 },
+        },
+      ],
+    });
+    assert.equal(awemes.length, 1);
+    assert.equal(awemes[0]?.awemeId, '7455555555555555555');
+    assert.equal(awemes[0]?.durationSec, 32.5);
+    assert.ok(buildFallbackWorkId({ title: '测试视频', author: '作者', duration: 20 }).startsWith('dom_'));
 
     assert.equal(
       matchesWatchTopicScope(

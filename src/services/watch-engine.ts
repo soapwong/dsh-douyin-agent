@@ -205,7 +205,10 @@ export class WatchEngine {
     const today = shanghaiDateString();
 
     try {
-      const opened = await this.browser.openBrowser(signal);
+      const opened = await this.browser.openBrowser(signal, {
+        focus: false,
+        ensureRecommend: settings.watchScope.mode === 'recommend',
+      });
       if (opened.state.gate.loginRequired || opened.state.gate.verificationRequired) {
         run.status = 'blocked';
         run.stopReason = opened.state.gate.message || '抖音需要登录或安全验证，自主观看已暂停。';
@@ -287,7 +290,7 @@ export class WatchEngine {
               if (!sw.changed) {
                 consecutiveSwitchFailures += 1;
                 if (consecutiveSwitchFailures >= 3) {
-                  run.stopReason = '未能识别当前抖音作品且连续切视频失败，已停止本轮观看。';
+                  run.stopReason = `未能识别当前抖音作品且连续切视频失败（pageKind=${st.pageKind}, url=${st.url}），请确认专用浏览器处于抖音推荐视频播放页。`;
                   break;
                 }
               }

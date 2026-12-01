@@ -1,4 +1,4 @@
-import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import { chromium, type BrowserContext, type CDPSession, type Page, type Response } from 'playwright-core';
 import type {
   CapturedFrame,
   DouyinComment,
@@ -11,10 +11,13 @@ import type { SettingsStore } from '../config/settings-store.js';
 import { detectBrowserExecutable } from './browser-finder.js';
 import {
   buildDouyinSearchUrl,
+  buildFallbackWorkId,
   canonicalDouyinVideoUrl,
   DOUYIN_RECOMMEND_URL,
   extractHashtags,
   isValidDouyinWorkUrl,
+  parseDouyinAwemeFeedPayload,
+  type CapturedAwemeMeta,
 } from './douyin-helpers.js';
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -34,7 +37,10 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export interface DouyinBrowserAdapter {
   isOpen(): boolean;
-  openBrowser(signal?: AbortSignal): Promise<{ opened: boolean; state: DouyinPageState; message: string }>;
+  openBrowser(
+    signal?: AbortSignal,
+    options?: { focus?: boolean; ensureRecommend?: boolean },
+  ): Promise<{ opened: boolean; state: DouyinPageState; message: string }>;
   getState(signal?: AbortSignal): Promise<DouyinPageState>;
   search(options: { query: string; limit?: number; signal?: AbortSignal }): Promise<{
     query: string;
@@ -86,13 +92,28 @@ export interface DouyinBrowserAdapter {
   close(): Promise<void>;
 }
 
+function workSignature(state: DouyinPageState): string | null {
+  if (state.video) {
+    return (
+      state.video.id ||
+      [state.video.title || '', state.video.author || '', state.video.duration ? Math.round(state.video.duration) : ''].join('|') ||
+      null
+    );
+  }
+  if (state.imagePost) return state.imagePost.id;
+  if (state.liveRoomId) return `live:${state.liveRoomId}`;
+  return null;
+}
+
 export class DouyinSession implements DouyinBrowserAdapter {
   private readonly paths: RuntimePaths;
   private readonly settingsStore: SettingsStore;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  private cdpSession: CDPSession | null = null;
   private actionChain: Promise<void> = Promise.resolve();
   private cachedSearchResults: DouyinSearchCard[] = [];
+  private capturedAwemes = new Map<string, CapturedAwemeMeta>();
   private lastState: DouyinPageState | null = null;
   private lastComments: DouyinComment[] = [];
 
@@ -129,6 +150,58 @@ export class DouyinSession implements DouyinBrowserAdapter {
     }
   }
 
+  private attachPassiveNetworkObserver(page: Page): void {
+    page.on('response', (response: Response) => {
+      void this.onPassiveResponse(response);
+    });
+  }
+
+  private async onPassiveResponse(response: Response): Promise<void> {
+    try {
+      const url = response.url();
+      if (!url.includes('/aweme/v1/web/')) return;
+      if (response.status() !== 200) return;
+      const ct = response.headers()['content-type'] || '';
+      if (!ct.includes('application/json')) return;
+      const json = await response.json().catch(() => null);
+      if (!json) return;
+      const items = parseDouyinAwemeFeedPayload(json);
+      for (const item of items) {
+        this.capturedAwemes.set(item.awemeId, item);
+      }
+      if (this.capturedAwemes.size > 300) {
+        const oldestKeys = [...this.capturedAwemes.keys()].slice(0, this.capturedAwemes.size - 250);
+        for (const k of oldestKeys) this.capturedAwemes.delete(k);
+      }
+    } catch {
+      // Passive capture must never affect playback
+    }
+  }
+
+  private matchCapturedAweme(title: string | null, author: string | null, duration: number | null): CapturedAwemeMeta | null {
+    if (this.capturedAwemes.size === 0) return null;
+    const normTitle = (title || '').replace(/\s+/g, '').toLowerCase();
+    const normAuthor = (author || '').replace(/^@/, '').replace(/\s+/g, '').toLowerCase();
+
+    for (const meta of [...this.capturedAwemes.values()].reverse()) {
+      const mAuthor = meta.author.replace(/\s+/g, '').toLowerCase();
+      const mDesc = meta.desc.replace(/\s+/g, '').toLowerCase();
+      const authorHit = Boolean(normAuthor && mAuthor && (mAuthor === normAuthor || normAuthor.includes(mAuthor)));
+      const titleHit = Boolean(
+        normTitle.length >= 6 &&
+          mDesc.length >= 6 &&
+          (mDesc.includes(normTitle.slice(0, 18)) || normTitle.includes(mDesc.slice(0, 18))),
+      );
+      const durHit =
+        duration !== null && meta.durationSec !== null && Math.abs(duration - meta.durationSec) <= 1.5;
+
+      if ((authorHit && titleHit) || (titleHit && durHit) || (authorHit && durHit && normTitle.length === 0)) {
+        return meta;
+      }
+    }
+    return null;
+  }
+
   private async ensurePage(signal?: AbortSignal): Promise<Page> {
     signal?.throwIfAborted();
     if (this.context && this.page && !this.page.isClosed()) {
@@ -143,7 +216,14 @@ export class DouyinSession implements DouyinBrowserAdapter {
       );
     }
 
-    const args = ['--disable-infobars'];
+    // Use native desktop window sizing (viewport: null) to eliminate Windows HiDPI emulation flicker!
+    const width = Math.max(1024, Math.min(1920, settings.browser.viewportWidth || 1280));
+    const height = Math.max(700, Math.min(1200, settings.browser.viewportHeight || 820));
+    const args = [
+      '--disable-infobars',
+      '--autoplay-policy=no-user-gesture-required',
+      `--window-size=${width},${height}`,
+    ];
     if (settings.switches.silentWatch) {
       args.push('--mute-audio');
     }
@@ -151,21 +231,30 @@ export class DouyinSession implements DouyinBrowserAdapter {
     this.context = await chromium.launchPersistentContext(this.paths.browserProfileDir, {
       executablePath: detected.executablePath,
       headless: false,
-      viewport: {
-        width: settings.browser.viewportWidth,
-        height: settings.browser.viewportHeight,
-      },
+      viewport: null,
+      ignoreDefaultArgs: settings.switches.silentWatch ? [] : ['--mute-audio'],
       args,
     });
 
     this.context.on('close', () => {
       this.context = null;
       this.page = null;
+      this.cdpSession = null;
     });
 
     const pages = this.context.pages();
-    this.page = pages[0] ?? (await this.context.newPage());
-    return this.page;
+    const page = pages[0] ?? (await this.context.newPage());
+    this.attachPassiveNetworkObserver(page);
+    this.page = page;
+    this.cdpSession = null;
+    return page;
+  }
+
+  private async getCdpSession(page: Page): Promise<CDPSession> {
+    if (!this.cdpSession) {
+      this.cdpSession = await page.context().newCDPSession(page);
+    }
+    return this.cdpSession;
   }
 
   private async syncMuteOnPage(page: Page, silent: boolean): Promise<void> {
@@ -221,17 +310,35 @@ export class DouyinSession implements DouyinBrowserAdapter {
       };
 
       const clean = (val: string | null | undefined): string => (val ?? '').replace(/\s+/g, ' ').trim();
-      const workId = (href: string): string | null => {
+      const workIdFromUrl = (href: string): string | null => {
         try {
           const u = new URL(href, location.href);
           return (
-            /\/(?:video|note)\/(\d+)/.exec(u.pathname)?.[1] ||
+            /\/(?:video|note)\/(\d{6,32})/.exec(u.pathname)?.[1] ||
             u.searchParams.get('modal_id') ||
             u.searchParams.get('aweme_id')
           );
         } catch {
           return null;
         }
+      };
+
+      const idFromElementTree = (el: Element | null): string | null => {
+        let cur: Element | null = el;
+        for (let depth = 0; cur && depth < 12; depth++) {
+          for (const attr of ['data-e2e-vid', 'data-aweme-id', 'data-vid', 'data-item-id', 'data-video-id']) {
+            const val = cur.getAttribute(attr);
+            if (val && /^\d{6,32}$/.test(val.trim())) return val.trim();
+          }
+          const cls = typeof cur.className === 'string' ? cur.className : '';
+          const clsMatch = /(?:^|\s)video_(\d{6,32})(?:\s|$)/.exec(cls);
+          if (clsMatch?.[1]) return clsMatch[1];
+          const idAttr = cur.getAttribute('id') || '';
+          const idMatch = /(\d{15,25})/.exec(idAttr);
+          if (idMatch?.[1]) return idMatch[1];
+          cur = cur.parentElement;
+        }
+        return null;
       };
 
       const privateSelector = '[data-e2e="im-dialog"],[data-e2e="conversation-item"]';
@@ -244,7 +351,8 @@ export class DouyinSession implements DouyinBrowserAdapter {
         .join('\n')
         .slice(-7000);
 
-      const loginRequired = /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(visibleLeafText);
+      const loginModalVisible = [...document.querySelectorAll('#login-pannel, [id*="login-panel"], [class*="login-modal"], [data-e2e="login-modal"]')].some(visible);
+      const loginRequired = loginModalVisible || /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(visibleLeafText);
       const verificationRequired =
         [...document.querySelectorAll('#captcha_container,[id^="captcha_container"],[data-e2e="captcha-container"]')].some(
           visible,
@@ -259,6 +367,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
             Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top));
           return { element, area };
         })
+        .filter((item) => item.area >= 40_000)
         .sort((a, b) => b.area - a.area);
 
       const activeVideoEl = videos[0]?.element ?? null;
@@ -269,6 +378,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
         title: string | null;
         author: string | null;
         authorUrl: string | null;
+        src: string;
         time: number;
         duration: number | null;
         paused: boolean;
@@ -283,36 +393,34 @@ export class DouyinSession implements DouyinBrowserAdapter {
       } | null = null;
 
       if (activeVideoEl) {
-        activeContainer = activeVideoEl.closest('[data-e2e="feed-active-video"],[data-e2e="video-detail"]');
+        activeContainer = activeVideoEl.closest(
+          '[data-e2e="feed-active-video"],[data-e2e="video-detail"],.swiper-slide-active',
+        );
         if (!activeContainer) {
           let p = activeVideoEl.parentElement;
-          for (let i = 0; p?.parentElement && i < 8; i++) {
-            if (p.querySelector('[data-e2e="video-desc"],[class*="video-info-detail"]')) {
+          for (let i = 0; p?.parentElement && i < 10; i++) {
+            if (p.querySelector('[data-e2e="video-desc"],[data-e2e="video-title"],[class*="video-info-detail"]')) {
               activeContainer = p;
               break;
             }
             p = p.parentElement;
           }
         }
-        const playerClass = activeVideoEl.closest('[data-e2e="player-container"]')?.className ?? '';
-        const activeClass = activeContainer?.className ?? '';
-        const playerId = /(?:^|\s)video_(\d+)(?:\s|$)/.exec(playerClass)?.[1] ?? null;
-        const containerId = /(?:^|\s)video_(\d+)(?:\s|$)/.exec(activeClass)?.[1] ?? null;
         const links = [...(activeContainer?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? [])].filter(
           (a) => visible(a) && !a.closest(privateSelector),
         );
         const id =
-          playerId ||
-          containerId ||
-          links.map((a) => workId(a.href)).find(Boolean) ||
-          workId(location.href) ||
+          idFromElementTree(activeVideoEl) ||
+          idFromElementTree(activeContainer) ||
+          links.map((a) => workIdFromUrl(a.href)).find(Boolean) ||
+          workIdFromUrl(location.href) ||
           null;
 
         const titleEl = activeContainer?.querySelector(
-          '[data-e2e="video-desc"],[data-e2e="video-title"],[data-e2e="detail-video-info"],[class*="video-info-detail"]',
+          '[data-e2e="video-desc"],[data-e2e="video-title"],[data-e2e="detail-video-info"],[class*="video-info-detail"],[class*="desc"]',
         );
         const authorLink = links.find((a) => /\/user\//.test(a.href));
-        const authorSpan = [...(activeContainer?.querySelectorAll('span,div') ?? [])].find(
+        const authorSpan = [...(activeContainer?.querySelectorAll('span,div,a') ?? [])].find(
           (e) => e.childElementCount === 0 && /^@/.test(clean(e.textContent)) && visible(e),
         );
         const authorRaw = clean(authorLink?.textContent || authorSpan?.textContent || '').replace(/^@\s*/, '');
@@ -333,6 +441,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
           title: clean(titleEl?.textContent).slice(0, 1000) || null,
           author: authorRaw || null,
           authorUrl: authorLink?.href || null,
+          src: activeVideoEl.currentSrc || activeVideoEl.src || '',
           time: Number.isFinite(activeVideoEl.currentTime) ? activeVideoEl.currentTime : 0,
           duration: Number.isFinite(activeVideoEl.duration) ? activeVideoEl.duration : null,
           paused: activeVideoEl.paused,
@@ -347,7 +456,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
         };
       }
 
-      // Check image post / note carousel when no primary video
+      // Check image post / note carousel when no active video
       let imagePost: {
         id: string;
         url: string;
@@ -370,10 +479,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
           location.pathname.startsWith('/note/') ||
           Boolean(noteContainer.querySelector('.dySwiperSlide,[data-e2e="photo-image"],[data-e2e="note-image"]'));
         if (isImageMarker) {
-          const id =
-            /(?:^|\s)video_(\d{10,30})(?:\s|$)/.exec(noteContainer.className || '')?.[1] ||
-            noteContainer.getAttribute('data-aweme-id') ||
-            workId(location.href);
+          const id = idFromElementTree(noteContainer) || workIdFromUrl(location.href);
           if (id) {
             const titleEl = noteContainer.querySelector('[data-e2e="video-desc"],[data-e2e="video-title"]');
             const authorEl = noteContainer.querySelector('a[href*="/user/"]');
@@ -395,7 +501,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
       let liveRoomId: string | null = null;
       if (directLive) {
         liveRoomId = /^\/(\d{4,30})/.exec(location.pathname)?.[1] ?? null;
-      } else if (!video?.id && !imagePost && noteContainer) {
+      } else if (!video && !imagePost && noteContainer) {
         const liveLink = [...noteContainer.querySelectorAll<HTMLAnchorElement>('a[href*="live.douyin.com/"]')].find(visible);
         if (liveLink) {
           liveRoomId = /live\.douyin\.com\/(\d{4,30})/.exec(liveLink.href)?.[1] ?? null;
@@ -425,8 +531,8 @@ export class DouyinSession implements DouyinBrowserAdapter {
           const anchor = (node.matches('a') ? node : node.querySelector('a[href*="/video/"],a[href*="modal_id="]')) as HTMLAnchorElement | null;
           const card = node.closest('.search-result-card,[data-e2e="search-card"],[data-e2e="search-result"]') || node;
           const id =
-            (anchor?.href ? workId(anchor.href) : null) ||
-            card.getAttribute('data-aweme-id') ||
+            (anchor?.href ? workIdFromUrl(anchor.href) : null) ||
+            idFromElementTree(card) ||
             /waterfall_item_(\d+)/.exec(card.closest('[id^="waterfall_item_"]')?.id ?? '')?.[1] ||
             null;
           const title =
@@ -452,22 +558,10 @@ export class DouyinSession implements DouyinBrowserAdapter {
         }
       }
 
-      const pageKind = directLive
-        ? ('live-room' as const)
-        : liveRoomId
-          ? ('live-preview' as const)
-          : imagePost
-            ? ('image-post' as const)
-            : video?.id
-              ? ('video' as const)
-              : location.pathname.startsWith('/search/')
-                ? ('search' as const)
-                : ('unknown' as const);
-
       return {
         url: location.href,
         pageTitle: document.title,
-        pageKind,
+        directLive,
         video,
         imagePost,
         liveRoomId,
@@ -488,17 +582,71 @@ export class DouyinSession implements DouyinBrowserAdapter {
       };
     });
 
+    // Enrich video ID / metadata from passive network responses, or compute stable fallback fingerprint if actively playing
+    let resolvedVideo = raw.video
+      ? {
+          id: raw.video.id,
+          url: raw.video.url,
+          title: raw.video.title,
+          author: raw.video.author,
+          authorUrl: raw.video.authorUrl,
+          tags: extractHashtags(raw.video.title),
+          time: raw.video.time,
+          duration: raw.video.duration,
+          paused: raw.video.paused,
+          muted: raw.video.muted,
+          ended: raw.video.ended,
+          readyState: raw.video.readyState,
+          width: raw.video.width,
+          height: raw.video.height,
+          likesText: raw.video.likesText,
+          commentsText: raw.video.commentsText,
+          collectsText: raw.video.collectsText,
+        }
+      : null;
+
+    if (resolvedVideo && !resolvedVideo.id) {
+      const matched = this.matchCapturedAweme(resolvedVideo.title, resolvedVideo.author, resolvedVideo.duration);
+      if (matched) {
+        resolvedVideo.id = matched.awemeId;
+        resolvedVideo.url = canonicalDouyinVideoUrl(matched.awemeId);
+        if (!resolvedVideo.title && matched.desc) {
+          resolvedVideo.title = matched.desc;
+          resolvedVideo.tags = extractHashtags(matched.desc);
+        }
+        if (!resolvedVideo.author && matched.author) resolvedVideo.author = matched.author;
+        if (!resolvedVideo.likesText && matched.likesText) resolvedVideo.likesText = matched.likesText;
+        if (!resolvedVideo.commentsText && matched.commentsText) resolvedVideo.commentsText = matched.commentsText;
+        if (!resolvedVideo.collectsText && matched.collectsText) resolvedVideo.collectsText = matched.collectsText;
+      } else if (resolvedVideo.readyState >= 2 || resolvedVideo.width >= 100 || resolvedVideo.title) {
+        resolvedVideo.id = buildFallbackWorkId({
+          title: resolvedVideo.title,
+          author: resolvedVideo.author,
+          duration: resolvedVideo.duration,
+          src: raw.video?.src,
+        });
+        resolvedVideo.url = raw.url;
+      }
+    }
+
+    const pageKind = raw.directLive
+      ? ('live-room' as const)
+      : raw.liveRoomId
+        ? ('live-preview' as const)
+        : raw.imagePost
+          ? ('image-post' as const)
+          : resolvedVideo?.id
+            ? ('video' as const)
+            : raw.url.includes('/search/')
+              ? ('search' as const)
+              : ('unknown' as const);
+
     const state: DouyinPageState = {
       browserOpen: true,
       url: raw.url,
       pageTitle: raw.pageTitle,
-      pageKind: raw.pageKind,
-      video: raw.video
-        ? {
-            ...raw.video,
-            tags: extractHashtags(raw.video.title),
-          }
-        : null,
+      pageKind,
+      video: resolvedVideo,
       imagePost: raw.imagePost,
       liveRoomId: raw.liveRoomId,
       searchResults: raw.searchResults,
@@ -514,19 +662,110 @@ export class DouyinSession implements DouyinBrowserAdapter {
     return structuredClone(state);
   }
 
-  async openBrowser(signal?: AbortSignal) {
+  private async ensureRecommendPlayer(page: Page, signal?: AbortSignal): Promise<DouyinPageState> {
+    let state = await this.inspectPage(page);
+    if (state.gate.loginRequired || state.gate.verificationRequired) return state;
+    if (state.pageKind === 'video' || state.pageKind === 'image-post') return state;
+
+    // Navigate explicitly to Douyin recommend feed if on jingxuan grid, profile, search, or blank page
+    await page.goto(DOUYIN_RECOMMEND_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await sleep(2200, signal);
+    state = await this.inspectPage(page);
+    if (state.pageKind === 'video' || state.pageKind === 'image-post' || state.gate.loginRequired || state.gate.verificationRequired) {
+      return state;
+    }
+
+    // If Douyin still showed a grid/精选 tab instead of vertical player, click "推荐" sidebar nav
+    const recTab = page
+      .locator('[data-e2e="douyin-navigation"] a, nav a, [class*="nav"] a')
+      .filter({ hasText: /^推荐$/ })
+      .first();
+    if ((await recTab.count()) > 0 && (await recTab.isVisible().catch(() => false))) {
+      await recTab.click({ timeout: 3_000 }).catch(() => {});
+      await sleep(2200, signal);
+      state = await this.inspectPage(page);
+    }
+
+    return state;
+  }
+
+  /**
+   * Zero-flicker frame capture:
+   * 1) For <video>, draw directly onto an offscreen <canvas> inside the page (no scrolling, no GPU overlay flash!).
+   * 2) If cross-origin tainted or non-video page, fall back to raw CDP Page.captureScreenshot (no Playwright scroll/clip mutation).
+   */
+  private async captureFrameFlickerFree(page: Page, state: DouyinPageState): Promise<string | null> {
+    if (state.pageKind === 'video') {
+      const canvasResult = await page.evaluate(() => {
+        const videos = [...document.querySelectorAll('video')]
+          .filter((v) => {
+            const r = v.getBoundingClientRect();
+            return r.width >= 100 && r.height >= 100 && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0;
+          })
+          .sort((a, b) => {
+            const ra = a.getBoundingClientRect();
+            const rb = b.getBoundingClientRect();
+            return rb.width * rb.height - ra.width * ra.height;
+          });
+        const video = videos[0];
+        if (!video) return { ok: false, reason: 'no-video' };
+        const maxSide = 720;
+        const ratio = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(2, Math.floor(video.videoWidth * ratio));
+        canvas.height = Math.max(2, Math.floor(video.videoHeight * ratio));
+        try {
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return { ok: false, reason: 'no-ctx' };
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+          if (!dataUrl.startsWith('data:image/jpeg;base64,')) return { ok: false, reason: 'bad-encode' };
+          return { ok: true, data: dataUrl.slice('data:image/jpeg;base64,'.length) };
+        } catch (err) {
+          return { ok: false, reason: (err as Error)?.name || 'canvas-error' };
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      });
+      if (canvasResult.ok && typeof canvasResult.data === 'string' && canvasResult.data.length > 0) {
+        return canvasResult.data;
+      }
+    }
+
+    // Fallback: direct CDP Page.captureScreenshot (never mutates scroll or animations)
+    try {
+      const cdp = await this.getCdpSession(page);
+      const res = await cdp.send('Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: 70,
+        captureBeyondViewport: false,
+        fromSurface: true,
+      });
+      return typeof res?.data === 'string' && res.data.length > 0 ? res.data : null;
+    } catch {
+      const buf = await page.screenshot({ type: 'jpeg', quality: 70, animations: 'allow' });
+      return buf.toString('base64');
+    }
+  }
+
+  async openBrowser(signal?: AbortSignal, options: { focus?: boolean; ensureRecommend?: boolean } = {}) {
+    const focus = options.focus !== false;
+    const ensureRecommend = options.ensureRecommend === true;
     return this.withLock(async () => {
       const page = await this.ensurePage(signal);
       const url = page.url();
       if (!url || url === 'about:blank' || !url.includes('douyin.com')) {
         await page.goto(DOUYIN_RECOMMEND_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-        await sleep(1600, signal);
+        await sleep(1800, signal);
       }
       if (this.settingsStore.get().switches.silentWatch) {
         await this.syncMuteOnPage(page, true);
       }
-      await page.bringToFront().catch(() => {});
-      const state = await this.inspectPage(page);
+      if (focus) {
+        await page.bringToFront().catch(() => {});
+      }
+      const state = ensureRecommend ? await this.ensureRecommendPlayer(page, signal) : await this.inspectPage(page);
       return {
         opened: true,
         state,
@@ -600,40 +839,69 @@ export class DouyinSession implements DouyinBrowserAdapter {
     return this.withLock(async () => {
       const page = await this.ensurePage(signal);
       const before = await this.inspectPage(page);
+      const beforeSig = workSignature(before);
       const beforeId = before.video?.id ?? before.imagePost?.id ?? before.liveRoomId ?? null;
 
       if (before.gate.loginRequired || before.gate.verificationRequired) {
         return { changed: false, previousId: beforeId, currentId: beforeId, state: before };
       }
 
-      const arrowSel = `[data-e2e="video-switch-${direction}-arrow"]`;
-      const arrow = page.locator(arrowSel).first();
+      const verifyChanged = async (): Promise<{ changed: boolean; state: DouyinPageState }> => {
+        await sleep(1100, signal);
+        if (this.settingsStore.get().switches.silentWatch) {
+          await this.syncMuteOnPage(page, true);
+        }
+        const after = await this.inspectPage(page);
+        const afterSig = workSignature(after);
+        return {
+          changed: Boolean(afterSig && afterSig !== beforeSig),
+          state: after,
+        };
+      };
+
+      // Strategy 1: Native Douyin switch arrow button
+      const arrow = page.locator(`[data-e2e="video-switch-${direction}-arrow"]`).first();
       if ((await arrow.count()) > 0 && (await arrow.isVisible().catch(() => false))) {
-        await arrow.click({ timeout: 3_000 }).catch(() => {});
-      } else {
-        await page.keyboard.press(direction === 'next' ? 'ArrowDown' : 'ArrowUp');
+        await arrow.click({ timeout: 2_500 }).catch(() => {});
+        const check1 = await verifyChanged();
+        if (check1.changed) {
+          return {
+            changed: true,
+            previousId: beforeId,
+            currentId: check1.state.video?.id ?? check1.state.imagePost?.id ?? check1.state.liveRoomId ?? null,
+            state: check1.state,
+          };
+        }
       }
 
-      await sleep(1200, signal);
-      if (this.settingsStore.get().switches.silentWatch) {
-        await this.syncMuteOnPage(page, true);
+      // Strategy 2: Mouse wheel over the center of the video viewport (most reliable on Douyin web)
+      const box = await page.evaluate(() => {
+        const el =
+          document.querySelector('[data-e2e="feed-active-video"], [data-e2e="player-container"], video') ||
+          document.body;
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      });
+      await page.mouse.move(Math.max(100, box.x), Math.max(100, box.y));
+      await page.mouse.wheel(0, direction === 'next' ? 650 : -650);
+      const check2 = await verifyChanged();
+      if (check2.changed) {
+        return {
+          changed: true,
+          previousId: beforeId,
+          currentId: check2.state.video?.id ?? check2.state.imagePost?.id ?? check2.state.liveRoomId ?? null,
+          state: check2.state,
+        };
       }
-      let after = await this.inspectPage(page);
-      let afterId = after.video?.id ?? after.imagePost?.id ?? after.liveRoomId ?? null;
 
-      // Fallback once with keyboard if arrow click didn't trigger switch
-      if (beforeId && afterId === beforeId) {
-        await page.keyboard.press(direction === 'next' ? 'ArrowDown' : 'ArrowUp');
-        await sleep(1200, signal);
-        after = await this.inspectPage(page);
-        afterId = after.video?.id ?? after.imagePost?.id ?? after.liveRoomId ?? null;
-      }
-
+      // Strategy 3: Keyboard ArrowDown / ArrowUp
+      await page.keyboard.press(direction === 'next' ? 'ArrowDown' : 'ArrowUp');
+      const check3 = await verifyChanged();
       return {
-        changed: Boolean(afterId && afterId !== beforeId) || (!beforeId && Boolean(afterId)),
+        changed: check3.changed,
         previousId: beforeId,
-        currentId: afterId,
-        state: after,
+        currentId: check3.state.video?.id ?? check3.state.imagePost?.id ?? check3.state.liveRoomId ?? null,
+        state: check3.state,
       };
     }, signal);
   }
@@ -697,36 +965,13 @@ export class DouyinSession implements DouyinBrowserAdapter {
       }
 
       const startTime = initial.video?.time ?? 0;
-      const startId = initial.video?.id ?? initial.imagePost?.id ?? null;
+      const startSig = workSignature(initial);
       const frames: CapturedFrame[] = [];
-      const intervalMs = Math.max(600, Math.round((seconds * 1000) / maxFrames));
-
-      const takeFrame = async (idx: number, label: string, currentState: DouyinPageState): Promise<boolean> => {
-        options.signal?.throwIfAborted();
-        if (currentState.gate.loginRequired || currentState.gate.verificationRequired || currentState.gate.privateChatVisible) {
-          return false;
-        }
-        const player = page.locator('[data-e2e="feed-active-video"] video, [data-e2e="video-detail"] video, [data-e2e="player-container"]').first();
-        let buffer: Buffer;
-        if ((await player.count()) > 0 && (await player.isVisible().catch(() => false))) {
-          buffer = await player.screenshot({ type: 'jpeg', quality: 76 });
-        } else {
-          buffer = await page.screenshot({ type: 'jpeg', quality: 74 });
-        }
-        frames.push({
-          mimeType: 'image/jpeg',
-          data: buffer.toString('base64'),
-          label,
-          index: idx,
-          videoId: currentState.video?.id ?? currentState.imagePost?.id ?? null,
-          playbackTimeSec: currentState.video ? Number(currentState.video.time.toFixed(1)) : null,
-          timestampMs: Date.now(),
-        });
-        return true;
-      };
+      const intervalMs = Math.max(700, Math.round((seconds * 1000) / maxFrames));
 
       let latest = initial;
       for (let i = 0; i < maxFrames; i++) {
+        options.signal?.throwIfAborted();
         if (i > 0) {
           if (initial.pageKind === 'image-post') {
             const nextSlide = page.locator('[data-e2e="image-next"],[data-e2e="photo-next"],.swiper-button-next').first();
@@ -736,19 +981,32 @@ export class DouyinSession implements DouyinBrowserAdapter {
           }
           await sleep(intervalMs, options.signal);
           latest = await this.inspectPage(page);
-          const nowId = latest.video?.id ?? latest.imagePost?.id ?? null;
-          if (startId && nowId && nowId !== startId) break;
+          if (latest.gate.loginRequired || latest.gate.verificationRequired || latest.gate.privateChatVisible) break;
+          const nowSig = workSignature(latest);
+          if (startSig && nowSig && nowSig !== startSig) break;
         }
-        const ok = await takeFrame(i + 1, `第 ${i + 1}/${maxFrames} 帧`, latest);
-        if (!ok) break;
+        const b64 = await this.captureFrameFlickerFree(page, latest);
+        if (b64) {
+          frames.push({
+            mimeType: 'image/jpeg',
+            data: b64,
+            label: `第 ${i + 1}/${maxFrames} 帧`,
+            index: i + 1,
+            videoId: latest.video?.id ?? latest.imagePost?.id ?? null,
+            playbackTimeSec: latest.video ? Number(latest.video.time.toFixed(1)) : null,
+            timestampMs: Date.now(),
+          });
+        }
       }
 
       const endTime = latest.video?.time ?? startTime;
       const watchedSeconds =
-        latest.video && latest.video.id === initial.video?.id
+        latest.video && workSignature(latest) === startSig
           ? Math.max(0, Number((endTime - startTime).toFixed(1)))
           : Number(seconds.toFixed(1));
-      const playbackProgressed = latest.video ? watchedSeconds >= 0.4 || (!latest.video.paused && latest.video.readyState >= 2) : frames.length > 0;
+      const playbackProgressed = latest.video
+        ? watchedSeconds >= 0.4 || (!latest.video.paused && latest.video.readyState >= 2)
+        : frames.length > 0;
 
       const safeFrames =
         latest.gate.loginRequired || latest.gate.verificationRequired || latest.gate.privateChatVisible ? [] : frames;
@@ -775,20 +1033,22 @@ export class DouyinSession implements DouyinBrowserAdapter {
       if (state.gate.loginRequired || state.gate.verificationRequired || state.gate.privateChatVisible) {
         return { state, frames: [] };
       }
-      const buffer = await page.screenshot({ type: 'jpeg', quality: 76 });
+      const b64 = await this.captureFrameFlickerFree(page, state);
       return {
         state,
-        frames: [
-          {
-            mimeType: 'image/jpeg' as const,
-            data: buffer.toString('base64'),
-            label: '抖音当前页面截图',
-            index: 1,
-            videoId: state.video?.id ?? state.imagePost?.id ?? null,
-            playbackTimeSec: state.video ? Number(state.video.time.toFixed(1)) : null,
-            timestampMs: Date.now(),
-          },
-        ],
+        frames: b64
+          ? [
+              {
+                mimeType: 'image/jpeg' as const,
+                data: b64,
+                label: '抖音当前页面截图',
+                index: 1,
+                videoId: state.video?.id ?? state.imagePost?.id ?? null,
+                playbackTimeSec: state.video ? Number(state.video.time.toFixed(1)) : null,
+                timestampMs: Date.now(),
+              },
+            ]
+          : [],
       };
     }, signal);
   }
@@ -840,11 +1100,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
       }, maxCount);
 
       this.lastComments = comments;
-      return {
-        videoId: state.video?.id ?? state.imagePost?.id ?? null,
-        gate: state.gate,
-        comments,
-      };
+      return { videoId: state.video?.id ?? state.imagePost?.id ?? null, gate: state.gate, comments };
     }, options.signal);
   }
 
@@ -901,21 +1157,20 @@ export class DouyinSession implements DouyinBrowserAdapter {
 
   async applySilentMode(silent: boolean, signal?: AbortSignal) {
     return this.withLock(async () => {
-      if (!this.isOpen() || !this.page) {
-        return { applied: false, silent };
-      }
+      if (!this.isOpen() || !this.page) return { applied: false, silent };
       await this.syncMuteOnPage(this.page, silent);
       return { applied: true, silent };
     }, signal);
   }
 
   async close(): Promise<void> {
+    const cdp = this.cdpSession;
     const ctx = this.context;
+    this.cdpSession = null;
     this.context = null;
     this.page = null;
-    if (ctx) {
-      await ctx.close().catch(() => {});
-    }
+    if (cdp) await cdp.detach().catch(() => {});
+    if (ctx) await ctx.close().catch(() => {});
   }
 }
 
