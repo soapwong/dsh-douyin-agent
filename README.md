@@ -1,14 +1,42 @@
-# dsh-douyin-agent · DeepSeek Harness 原生抖音助手插件
+# dsh-plugin-douyin · DeepSeek Harness 原生抖音助手插件
 
-面向 **DeepSeek Harness (DSH 0.2.x)** 的 TypeScript 分层原生插件：在专用持久化 Edge/Chrome 浏览器中受控浏览抖音电脑版，支持多帧分镜拼图与单格放大、可选视频音轨转写（本地 Whisper / 云端 ASR）、人格与本地共享记忆、证据型兴趣画像、好友/群聊许可互动与视频转发、自主公开评论护栏、结构化笔记沉淀、每日观看 Markdown 日报与人工确认草稿工坊。
+让 DeepSeek Harness（DSH 0.2.x）在独立持久化本地浏览器中受控刷抖音、多帧分镜识图与细节放大、沉淀结构化笔记与每日简报，并在严格护栏下可选启用视频音轨转写、本地共享记忆、好友/群聊许可互动与公开评论草稿工坊。
 
-> 本项目为社区第三方适配插件，非 DeepSeek 或抖音官方出品。所有敏感登录/验证码/私信画面自动拦截不送入模型；所有外发互动与音频转写能力默认关闭，并在代码层强制执行限额、许可名单、永久去重与收据人工核对护栏。
+> 本项目为社区第三方开源插件（MIT License），非 DeepSeek 或抖音官方出品。  
+> 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
+---
+
+## 快速安装
+
+要求 **DeepSeek Harness `0.2.x`（`>=0.2.0-rc.2 <0.3.0-0`）**、**Node.js `>= 22.13`**，以及本机已安装 **Microsoft Edge** 或 **Google Chrome**（支持 `web` / `desktop` profile）。
+
+### 通过 NPM 一键安装（推荐，支持 DSH 内置「插件中心」）
+```bash
+# Web profile
+dsh plugin --profile web add dsh-plugin-douyin
+
+# Desktop profile（请先完全退出 DeepSeek Harness Desktop）
+dsh plugin --profile desktop add dsh-plugin-douyin
+```
+
+### 通过 GitHub 源码安装
+```bash
+dsh plugin --profile web add github:soapwong/dsh-douyin-agent
+dsh plugin --profile desktop add github:soapwong/dsh-douyin-agent
+```
+
+安装完成后重启 DeepSeek Harness，进入 **「设置 → 抖音助手」**：
+1. 在 **「模型与风格」** 中选择 DSH 已配置的多模态模型；
+2. 点击顶部 **「打开抖音窗口」**（或在会话输入 `/douyin-open`）手动登录抖音电脑版；
+3. 按需在 **「总览与开关」** 开启对应功能即可使用。
 
 ---
 
 ## 核心功能与 16 项独立开关
 
-在 DeepSeek Harness **「设置 → 抖音助手 → 总览与开关」** 中可按需独立控制：
+- **能力分类**：`技能与智能体`（`agent`）→ `角色与人格`
+- 所有能力均可在 **「设置 → 抖音助手 → 总览与开关」** 独立开关，外发互动与音频转写默认全部关闭：
 
 | 分类 | 功能模块 | 开关字段 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -40,29 +68,22 @@
 
 ---
 
-## 安装与开发
+## 权限、风险与安全护栏
 
-要求 **Node.js >= 22.13** 及本机已安装 **Microsoft Edge** 或 **Google Chrome**。
+- **浏览器与登录隔离**：通过 `playwright-core` 启动独立的持久化用户目录（不读取用户日常浏览器 Cookie）；遇到登录弹窗、滑块/验证码或私信面板时自动拦截截图，绝不自动绕过验证码。
+- **外发防护**：`autoPublicComment`、`friendInteractions`、`autoShare`、`assistFillComment` 默认关闭；所有外发操作均记录持久化审计收据，送达状态不确定（`uncertain`）时自动暂停，待人工核对后才允许继续，避免重复发送。
+- **隐私与密钥保护**：主模型直接复用 DSH 已配置提供商，不重复保存主模型 API Key；可选云端音频转写密钥以 `0600` 权限只写保存于本机 `media-keys.env`（永不回显）；本地共享记忆自动拦截疑似密钥/密码/Cookie。
+- **外部依赖**：需访问抖音网页版（`www.douyin.com`）；若启用云端音频转写，将按你选择的后端（OpenAI 兼容 / MiMo / MiniMax）发送 1–10 秒视频音轨片段；选择 `local-whisper` 时完全离线在本机转写。
 
-### 从 GitHub 安装到 DSH
-```powershell
-# Desktop profile（请先完全退出 DeepSeek Harness Desktop）
-dsh plugin --profile desktop add github:soapwong/dsh-douyin-agent
+---
 
-# Web profile
-dsh plugin --profile web add github:soapwong/dsh-douyin-agent
-```
+## 本地开发与测试
 
-### 本地开发与测试
 ```powershell
 npm install
 npm run check
 .\scripts\install-local.ps1 -Profile desktop -Install
 ```
-
-安装完成后重启 DeepSeek Harness，进入 **「设置 → 抖音助手」**，在 **「模型与风格」** 选择已配置的 DSH 多模态模型，点击 **「打开抖音窗口」** 完成登录即可使用。
-
----
 
 ## 本机数据目录
 
@@ -79,3 +100,9 @@ npm run check
 - `drafts/drafts.json` — 草稿工坊持久化记录
 - `reports/YYYY-MM-DD.md` — 每日观看简报
 - `logs/watch-runs.jsonl` — 自主观看轮次审计日志
+
+---
+
+## 许可证
+
+[MIT](LICENSE)

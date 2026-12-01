@@ -171,7 +171,7 @@ function createApiClient(rpc?: TransportRpc) {
       });
       status = res.status;
       payload = await res.json().catch(() => {
-        throw new Error(`设置接口未返回 JSON（HTTP ${res.status}），请确认 dsh-douyin-agent 后端已启用。`);
+        throw new Error(`设置接口未返回 JSON（HTTP ${res.status}），请确认 dsh-plugin-douyin 后端已启用。`);
       });
     } else {
       throw new Error('当前 DSH 页面没有可用的设置通信通道，请完全退出后重启 DSH。');
@@ -559,7 +559,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
   return (
     <div style={styles.container}>
       <div style={styles.col}>
-        <h2 style={{ margin: 0 }}>DSH 抖音助手（dsh-douyin-agent）</h2>
+        <h2 style={{ margin: 0 }}>DSH 抖音助手（dsh-plugin-douyin）</h2>
         <p style={styles.muted}>
           在专用持久化 Edge/Chrome 中受控浏览抖音电脑版，多模态采样画面、按真实观看证据维护兴趣、沉淀结构化笔记、生成每日简报与人工确认草稿。
         </p>

@@ -1,4 +1,4 @@
-# DeepSeek Harness bundle patch for dsh-douyin-agent
+# DeepSeek Harness bundle patch for dsh-plugin-douyin
 - insert:
     - id: douyin-agent
-      name: dsh-douyin-agent
+      name: dsh-plugin-douyin

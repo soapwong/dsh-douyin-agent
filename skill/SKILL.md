@@ -1,9 +1,9 @@
 ---
-name: dsh-douyin-agent
+name: dsh-plugin-douyin
 description: DeepSeek Harness 原生抖音（Douyin）自主观看、多帧分镜拼图、视频音轨转写、人格与本地记忆、好友/群聊许可互动、自主公开评论、结构化笔记、每日简报与草稿工坊插件。
 ---
 
-# 抖音助手（dsh-douyin-agent）使用规范
+# 抖音助手（dsh-plugin-douyin）使用规范
 
 ## 入口与安全边界
 

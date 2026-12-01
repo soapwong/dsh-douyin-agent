@@ -83,7 +83,7 @@ function buildReportMarkdown(options: {
     lines.push('');
   }
 
-  lines.push('---', '_由 DeepSeek Harness 插件 `dsh-douyin-agent` 基于本机真实观看证据生成，不额外消耗模型额度。_', '');
+  lines.push('---', '_由 DeepSeek Harness 插件 `dsh-plugin-douyin` 基于本机真实观看证据生成，不额外消耗模型额度。_', '');
   return lines.join('\n');
 }
 

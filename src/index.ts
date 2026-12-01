@@ -52,7 +52,7 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
   let disposed = false;
 
   const getBrowser = (): DouyinBrowserAdapter => {
-    if (disposed) throw new Error('dsh-douyin-agent 插件已卸载。');
+    if (disposed) throw new Error('dsh-plugin-douyin 插件已卸载。');
     if (!browserInstance) {
       browserInstance = config.browserFactory
         ? config.browserFactory()

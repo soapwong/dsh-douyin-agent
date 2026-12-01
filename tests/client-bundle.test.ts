@@ -29,7 +29,7 @@ describe('DSH Client Bundle (dist/client.js)', () => {
 
     assert.ok(loaded);
     const def = loaded as { id: string; factory: (req: (id: string) => unknown) => Record<string, unknown> };
-    assert.equal(def.id, 'dsh-douyin-agent');
+    assert.equal(def.id, 'dsh-plugin-douyin');
 
     const mod = def.factory((id) => {
       if (id === 'react') {

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  检查或将 dsh-douyin-agent 安装到 DeepSeek Harness 指定 profile（默认仅只读检查）。
+  检查或将 dsh-plugin-douyin 安装到 DeepSeek Harness 指定 profile（默认仅只读检查）。
 
 .EXAMPLE
   .\scripts\install-local.ps1 -Profile desktop
@@ -18,7 +18,7 @@ $DistServer = Join-Path $RepoRoot 'dist\index.js'
 $DistClient = Join-Path $RepoRoot 'dist\client.js'
 $PatchFile = Join-Path $RepoRoot 'cordis.patch.yml'
 
-Write-Host "=== dsh-douyin-agent 本地安装检查 ===" -ForegroundColor Cyan
+Write-Host "=== dsh-plugin-douyin 本地安装检查 ===" -ForegroundColor Cyan
 Write-Host "项目目录: $RepoRoot"
 Write-Host "目标 Profile: $Profile"
 
