@@ -7,6 +7,7 @@ import type {
   DshCordisContext,
   DshCordisFiber,
   DshWebRoute,
+  MediaBackend,
 } from '../types.js';
 import type { SettingsPatch, SettingsStore } from '../config/settings-store.js';
 import { isWithinScheduleWindows, type UsageLedger } from '../config/usage-ledger.js';
@@ -15,6 +16,10 @@ import type { DouyinBrowserAdapter } from '../browser/douyin-session.js';
 import { canonicalDouyinVideoUrl } from '../browser/douyin-helpers.js';
 import type { LlmBridge } from '../services/llm-bridge.js';
 import type { PersonaStore } from '../services/persona-store.js';
+import type { MemoryStore } from '../services/memory-store.js';
+import type { MediaService } from '../services/media-service.js';
+import type { AutoCommentService } from '../services/comment-service.js';
+import type { ChatShareService } from '../services/chat-share-service.js';
 import type { NotesStore } from '../services/notes-store.js';
 import type { DraftStore } from '../services/draft-store.js';
 import type { ReportService } from '../services/report-service.js';
@@ -31,6 +36,9 @@ const POST_ROUTES = new Set([
   '/settings/update',
   '/models/refresh',
   '/persona/save',
+  '/memory/remember',
+  '/memory/delete',
+  '/media/credentials',
   '/browser/open',
   '/watch/start',
   '/watch/stop',
@@ -39,8 +47,16 @@ const POST_ROUTES = new Set([
   '/drafts/update',
   '/drafts/delete',
   '/drafts/assist-fill',
+  '/comments/resolve',
+  '/friends/contacts',
+  '/friends/start',
+  '/friends/stop',
+  '/friends/unpause',
+  '/friends/share-resolve',
+  '/friends/forward',
   '/reports/generate',
   '/diagnostics',
+  '/diagnostics/repair',
 ]);
 
 export interface SettingsApiDeps {
@@ -49,6 +65,10 @@ export interface SettingsApiDeps {
   getBrowser: () => DouyinBrowserAdapter;
   llmBridge: LlmBridge;
   personaStore: PersonaStore;
+  memoryStore: MemoryStore;
+  mediaService: MediaService;
+  commentService: AutoCommentService;
+  chatShareService: ChatShareService;
   notesStore: NotesStore;
   draftStore: DraftStore;
   reportService: ReportService;
@@ -117,6 +137,10 @@ export class SettingsApiController {
             browser: browserState,
             modelCatalog,
             persona: this.deps.personaStore.snapshot(20),
+            memories: this.deps.memoryStore.recall(undefined, 20),
+            media: this.deps.mediaService.status(),
+            autoComments: this.deps.commentService.state(),
+            friends: this.deps.chatShareService.state(),
             watch: this.deps.watchEngine.state(),
             scheduleWindow: isWithinScheduleWindows(settings.schedule),
             quota: this.deps.ledger.checkQuota(settings.schedule),
@@ -151,7 +175,13 @@ export class SettingsApiController {
         const patch = input as SettingsPatch;
         const updated = this.deps.settingsStore.update(patch);
         if (typeof patch.switches?.silentWatch === 'boolean') {
-          await this.deps.getBrowser().applySilentMode(patch.switches.silentWatch, signal).catch(() => {});
+          await this.deps
+            .getBrowser()
+            .applySilentMode(patch.switches.silentWatch, { minimizeWindow: patch.switches.silentWatch, signal })
+            .catch(() => {});
+        }
+        if (patch.switches?.friendInteractions === false || updated.friendPolicy.allowlist.length === 0) {
+          this.deps.chatShareService.stop();
         }
         return { status: 200, body: { settings: updated } };
       }
@@ -165,6 +195,29 @@ export class SettingsApiController {
         const md = typeof input.roleCardMarkdown === 'string' ? input.roleCardMarkdown : '';
         const saved = this.deps.personaStore.saveRoleCard(md);
         return { status: 200, body: { roleCardMarkdown: saved } };
+      }
+
+      if (pathname === '/memory/remember') {
+        const content = typeof input.content === 'string' ? input.content : '';
+        const kind = typeof input.kind === 'string' ? input.kind : 'general';
+        const item = this.deps.memoryStore.remember(content, kind);
+        return { status: 200, body: { item } };
+      }
+
+      if (pathname === '/memory/delete') {
+        const id = typeof input.id === 'string' ? input.id : '';
+        if (!id) return { status: 400, body: { error: '缺少记忆 id。' } };
+        return { status: 200, body: { deleted: this.deps.memoryStore.delete(id) } };
+      }
+
+      if (pathname === '/media/credentials') {
+        const backend = String(input.backend || '') as MediaBackend;
+        if (backend !== 'openai-compatible' && backend !== 'mimo' && backend !== 'minimax') {
+          return { status: 400, body: { error: `不支持保存该音频后端密钥：${backend}` } };
+        }
+        const apiKey = typeof input.apiKey === 'string' ? input.apiKey : '';
+        const res = this.deps.mediaService.saveCredential(backend, apiKey);
+        return { status: 200, body: { ...res, media: this.deps.mediaService.status() } };
       }
 
       if (pathname === '/browser/open') {
@@ -258,6 +311,60 @@ export class SettingsApiController {
         return { status: 200, body: fillResult };
       }
 
+      if (pathname === '/comments/resolve') {
+        const operationId = typeof input.operationId === 'string' ? input.operationId : '';
+        const outcome = input.outcome === 'confirmed' ? 'confirmed' : input.outcome === 'not-sent' ? 'not-sent' : null;
+        if (!operationId || !outcome) {
+          return { status: 400, body: { error: '请提供有效的 operationId 与核对结论（confirmed / not-sent）。' } };
+        }
+        const receipt = this.deps.commentService.resolveReceipt(operationId, outcome);
+        return { status: 200, body: { receipt, autoComments: this.deps.commentService.state() } };
+      }
+
+      if (pathname === '/friends/contacts') {
+        const res = await this.deps.chatShareService.discoverContacts(signal);
+        return { status: 200, body: { ...res, friends: this.deps.chatShareService.state() } };
+      }
+
+      if (pathname === '/friends/start') {
+        return { status: 200, body: { friends: this.deps.chatShareService.start() } };
+      }
+
+      if (pathname === '/friends/stop') {
+        return { status: 200, body: { friends: this.deps.chatShareService.stop() } };
+      }
+
+      if (pathname === '/friends/unpause') {
+        const recipientId = typeof input.recipientId === 'string' ? input.recipientId : '';
+        if (!recipientId) return { status: 400, body: { error: '缺少 recipientId。' } };
+        this.deps.chatShareService.unpauseContact(recipientId);
+        return { status: 200, body: { friends: this.deps.chatShareService.state() } };
+      }
+
+      if (pathname === '/friends/share-resolve') {
+        const operationId = typeof input.operationId === 'string' ? input.operationId : '';
+        const outcome = input.outcome === 'confirmed' ? 'confirmed' : input.outcome === 'not-sent' ? 'not-sent' : null;
+        if (!operationId || !outcome) {
+          return { status: 400, body: { error: '请提供有效的 operationId 与核对结论（confirmed / not-sent）。' } };
+        }
+        const receipt = this.deps.chatShareService.resolveShareReceipt(operationId, outcome);
+        return { status: 200, body: { receipt, friends: this.deps.chatShareService.state() } };
+      }
+
+      if (pathname === '/friends/forward') {
+        const recipientId = typeof input.recipientId === 'string' ? input.recipientId : '';
+        if (!recipientId) return { status: 400, body: { error: '请选择许可名单中的目标好友或群聊。' } };
+        const res = await this.deps.chatShareService.forwardVideo({
+          recipientId,
+          videoId: typeof input.videoId === 'string' ? input.videoId : undefined,
+          url: typeof input.url === 'string' ? input.url : undefined,
+          videoTitle: typeof input.videoTitle === 'string' ? input.videoTitle : undefined,
+          autonomous: false,
+          signal,
+        });
+        return { status: 200, body: { ...res, friends: this.deps.chatShareService.state() } };
+      }
+
       if (pathname === '/reports/generate') {
         const date = typeof input.date === 'string' && input.date ? input.date : shanghaiDateString();
         return { status: 200, body: this.deps.reportService.generate({ date, force: input.force === true }) };
@@ -265,6 +372,16 @@ export class SettingsApiController {
 
       if (pathname === '/diagnostics') {
         return { status: 200, body: { report: await this.deps.diagnosticsService.run(signal) } };
+      }
+
+      if (pathname === '/diagnostics/repair') {
+        const reportId = typeof input.reportId === 'string' ? input.reportId : '';
+        const action = input.action === 'reapply_silent' ? 'reapply_silent' : null;
+        if (!reportId || !action) {
+          return { status: 400, body: { error: '请提供有效的自检报告编号与修复动作。' } };
+        }
+        const res = await this.deps.diagnosticsService.repair(reportId, action, signal);
+        return { status: 200, body: res };
       }
 
       return { status: 404, body: { error: '接口不存在。' } };

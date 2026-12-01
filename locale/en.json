@@ -1,15 +1,18 @@
 {
   "plugin": {
     "title": "Douyin Agent",
-    "subtitle": "Controlled local browser Douyin watching, vision sampling, persona & interest memory, structured notes, daily digest, and draft studio"
+    "subtitle": "Controlled local browser Douyin watching, storyboard vision & zoom, video audio ASR, persona & shared memory, allowlisted friend/group chat & sharing, guarded public comments, structured notes, daily digest, and draft studio"
   },
   "tabs": {
     "overview": "Switches & Status",
     "watch": "Watch & Schedule",
-    "persona": "Persona & Interests",
+    "persona": "Persona & Memory",
+    "friends": "Friends & Share",
+    "comments": "Public Comments",
     "drafts": "Draft Studio",
     "notes": "Structured Notes",
     "reports": "Daily Digest",
+    "media": "Audio & Keys",
     "model": "Model & Style",
     "diagnostics": "Diagnostics & Usage"
   }

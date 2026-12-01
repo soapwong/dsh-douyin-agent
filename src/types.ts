@@ -6,6 +6,15 @@ export type InterestSignal = 'like' | 'dislike' | 'neutral';
 export type DraftKind = 'comment' | 'reply' | 'share';
 export type DraftStatus = 'pending' | 'copied' | 'applied' | 'dismissed';
 
+export type MediaBackend = 'local-whisper' | 'openai-compatible' | 'mimo' | 'minimax';
+export type OutboundReceiptStatus =
+  | 'reserved'
+  | 'confirmed'
+  | 'not-sent'
+  | 'uncertain'
+  | 'resolved-confirmed'
+  | 'resolved-not-sent';
+
 export interface FeatureSwitches {
   /** 允许专用持久化 Edge/Chrome 执行抖音导航、播放控制与画面观察 */
   browserControl: boolean;
@@ -27,8 +36,45 @@ export interface FeatureSwitches {
   draftShare: boolean;
   /** 人工确认后允许辅助将选定草稿填入抖音评论框（绝不自动点击发布） */
   assistFillComment: boolean;
-  /** 静默观看模式：页面视频强制静音且不抢占焦点 */
+  /** 静默观看模式：页面视频强制静音并尝试通过 CDP 最小化窗口 */
   silentWatch: boolean;
+  /** 视频多帧分镜拼图开关：开启后将多帧拼为单张编号分镜以节省多模态 Token */
+  storyboardGrid: boolean;
+  /** 可选视频音轨转写开关（默认关闭，仅录制当前视频音轨，绝不录麦克风） */
+  audioTranscribe: boolean;
+  /** 自主公开评论开关（默认关闭，受每日/单轮上限与同作品去重约束） */
+  autoPublicComment: boolean;
+  /** 好友与群聊许可互动总开关（默认关闭，仅处理已勾选的许可会话） */
+  friendInteractions: boolean;
+  /** 观看中自主向许可好友/群聊分享视频卡片（需同时开启好友互动总开关） */
+  autoShare: boolean;
+}
+
+export interface AutoCommentPolicy {
+  dailyLimit: number;
+  perRunLimit: number;
+}
+
+export interface MediaAudioSettings {
+  backend: MediaBackend;
+  whisperModel: string;
+  whisperCommand: string;
+  customBaseUrl: string;
+  customModel: string;
+}
+
+export interface AuthorizedContact {
+  id: string;
+  displayName: string;
+  isGroup: boolean;
+  identityKind: string;
+  addedAt: string;
+}
+
+export interface FriendInteractionPolicy {
+  allowlist: AuthorizedContact[];
+  groupMentionNames: string[];
+  pollIntervalSec: number;
 }
 
 export interface WatchTopicScope {
@@ -98,9 +144,70 @@ export interface DouyinSettings {
   switches: FeatureSwitches;
   watchScope: WatchTopicScope;
   schedule: WatchSchedulePolicy;
+  autoComment: AutoCommentPolicy;
+  media: MediaAudioSettings;
+  friendPolicy: FriendInteractionPolicy;
   draftStyle: DraftStyleSettings;
   model: ModelRouteSettings;
   browser: BrowserSettings;
+}
+
+export interface MemoryItem {
+  id: string;
+  content: string;
+  kind: string;
+  createdAt: string;
+}
+
+export interface StoryboardCellInfo {
+  cell: number;
+  label: string;
+  videoId: string | null;
+  playbackTimeSec: number | null;
+}
+
+export interface StoryboardManifest {
+  status: 'storyboard' | 'original';
+  sampleId?: string;
+  videoId?: string | null;
+  inputImages: number;
+  outputImages: number;
+  cols?: number;
+  rows?: number;
+  cells?: StoryboardCellInfo[];
+  reason?: string;
+}
+
+export interface DouyinChatContact {
+  id: string;
+  displayName: string;
+  isGroup: boolean;
+  identityKind: string;
+  lastSnippet: string;
+  unreadCount: number;
+}
+
+export interface DouyinChatMessage {
+  messageId: string;
+  direction: 'incoming' | 'outgoing' | 'unknown';
+  senderName: string;
+  text: string;
+  timeText: string;
+  mentionsSelf: boolean;
+  sharedVideoUrl?: string;
+}
+
+export interface OutboundReceipt {
+  operationId: string;
+  kind: 'comment' | 'share' | 'chat-reply';
+  status: OutboundReceiptStatus;
+  videoId?: string;
+  recipientId?: string;
+  recipientName?: string;
+  textPreview: string;
+  reason?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CapturedFrame {
@@ -311,8 +418,10 @@ export interface DiagnosticCheckItem {
 export interface DiagnosticsReport {
   reportId: string;
   generatedAt: string;
+  expiresAt: string;
   summary: { pass: number; warning: number; fail: number };
   checks: DiagnosticCheckItem[];
+  repairableActions: Array<{ id: 'reapply_silent'; label: string; description: string }>;
   paths: RuntimePaths;
 }
 
@@ -320,6 +429,7 @@ export interface RuntimePaths {
   rootDir: string;
   configDir: string;
   personaDir: string;
+  memoryDir: string;
   stateDir: string;
   notesDir: string;
   draftsDir: string;
@@ -327,11 +437,16 @@ export interface RuntimePaths {
   logsDir: string;
   browserProfileDir: string;
   settingsFile: string;
+  mediaEnvFile: string;
   roleCardFile: string;
   interestsFile: string;
+  memoriesFile: string;
   ledgerFile: string;
   notesIndexFile: string;
   draftsFile: string;
+  commentReceiptsFile: string;
+  shareReceiptsFile: string;
+  chatStateFile: string;
   watchLogFile: string;
 }
 
@@ -471,6 +586,7 @@ export interface DshCordisContext {
   llm?: DshLlmService;
   attachments?: DshAttachmentsService;
   get?: (service: string) => unknown;
+  on?: (event: string, listener: (payload: any) => void) => (() => void) | void;
   inject?: (deps: string[], callback: (ctx: DshCordisContext) => void) => DshCordisFiber;
   effect?: (callback: () => (() => void | Promise<void>) | void) => void;
 }

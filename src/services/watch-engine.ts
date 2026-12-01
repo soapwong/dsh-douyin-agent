@@ -18,6 +18,9 @@ import type { PersonaStore } from './persona-store.js';
 import type { NotesStore } from './notes-store.js';
 import type { DraftStore } from './draft-store.js';
 import type { ReportService } from './report-service.js';
+import type { StoryboardService } from './storyboard-service.js';
+import type { AutoCommentService } from './comment-service.js';
+import type { ChatShareService } from './chat-share-service.js';
 
 interface WatchDecision {
   action: 'watch_more' | 'next' | 'stop';
@@ -28,6 +31,8 @@ interface WatchDecision {
   interestSignal?: InterestSignal;
   reflection?: string;
   shouldArchive: boolean;
+  shouldComment?: boolean;
+  shareToIds?: string[];
 }
 
 export interface WatchEngineState {
@@ -49,6 +54,9 @@ export class WatchEngine {
   private readonly notesStore: NotesStore;
   private readonly draftStore: DraftStore;
   private readonly reportService: ReportService;
+  private readonly storyboardService?: StoryboardService;
+  private readonly commentService?: AutoCommentService;
+  private readonly chatShareService?: ChatShareService;
 
   private activeController: AbortController | null = null;
   private currentRun: WatchRunSummary | null = null;
@@ -68,6 +76,9 @@ export class WatchEngine {
     notesStore: NotesStore;
     draftStore: DraftStore;
     reportService: ReportService;
+    storyboardService?: StoryboardService;
+    commentService?: AutoCommentService;
+    chatShareService?: ChatShareService;
   }) {
     this.paths = options.paths;
     this.settingsStore = options.settingsStore;
@@ -78,6 +89,9 @@ export class WatchEngine {
     this.notesStore = options.notesStore;
     this.draftStore = options.draftStore;
     this.reportService = options.reportService;
+    this.storyboardService = options.storyboardService;
+    this.commentService = options.commentService;
+    this.chatShareService = options.chatShareService;
     this.lastRun = this.loadLastRun();
   }
 
@@ -239,9 +253,14 @@ export class WatchEngine {
           }
         }
 
+        if (settings.switches.silentWatch) {
+          await this.browser.applySilentMode(true, { minimizeWindow: true, signal }).catch(() => {});
+        }
+
         let consecutiveInvalid = 0;
         let consecutiveSwitchFailures = 0;
         let topicCursor = 0;
+        let runCommentAttempts = 0;
 
         while (run.status === 'running' && run.watchedCount < targetVideos) {
           signal.throwIfAborted();
@@ -337,8 +356,19 @@ export class WatchEngine {
             ? (await this.browser.readComments({ maxCount: settings.watchScope.maxCommentsPerVideo, closeAfter: true, signal })).comments
             : [];
 
+          // Pack frames into a single numbered storyboard grid when enabled to save multimodal token budget
+          const packed = this.storyboardService
+            ? await this.storyboardService.packFrames(this.browser, observed.frames, signal)
+            : { frames: observed.frames, manifest: { status: 'original' as const, inputImages: observed.frames.length, outputImages: observed.frames.length }, summary: '' };
+
           // Model decision (or heuristic if no model configured)
-          const decisionOutcome = await this.decideOnWork(st, observed.frames, comments.map((c) => `${c.author}: ${c.content}`), signal);
+          const decisionOutcome = await this.decideOnWork(
+            st,
+            packed.frames,
+            comments.map((c) => `${c.author}: ${c.content}`),
+            packed.summary,
+            signal,
+          );
           if (!decisionOutcome.valid || !decisionOutcome.decision) {
             consecutiveInvalid += 1;
             run.invalidDecisions += 1;
@@ -412,6 +442,44 @@ export class WatchEngine {
               });
               generatedDraftIds.push(d.id);
               run.draftsCreated += 1;
+            }
+          }
+
+          // Optional controlled autonomous public comment (default OFF; guarded by limits, dedupe & review receipts)
+          if (this.commentService && settings.switches.autoPublicComment && (decision.shouldComment || decision.shouldArchive)) {
+            const cRes = await this.commentService
+              .maybeCommentCurrentVideo({
+                browser: this.browser,
+                videoId: workId,
+                title,
+                author,
+                frames: packed.frames,
+                runAttemptsSoFar: runCommentAttempts,
+                signal,
+              })
+              .catch(() => ({ attempted: false, reason: 'comment-error' }));
+            if (cRes.attempted) runCommentAttempts += 1;
+          }
+
+          // Optional autonomous video card sharing to allowlisted friends/groups (default OFF)
+          if (
+            this.chatShareService &&
+            settings.switches.friendInteractions &&
+            settings.switches.autoShare &&
+            Array.isArray(decision.shareToIds) &&
+            decision.shareToIds.length > 0
+          ) {
+            for (const recipientId of decision.shareToIds.slice(0, 3)) {
+              signal.throwIfAborted();
+              await this.chatShareService
+                .forwardVideo({
+                  recipientId,
+                  videoId: workId,
+                  videoTitle: title,
+                  autonomous: true,
+                  signal,
+                })
+                .catch(() => {});
             }
           }
 
@@ -499,6 +567,7 @@ export class WatchEngine {
     state: DouyinPageState,
     frames: CapturedFrame[],
     commentSnippets: string[],
+    storyboardNote: string,
     signal: AbortSignal,
   ): Promise<{ valid: boolean; decision?: WatchDecision }> {
     const title = state.video?.title || state.imagePost?.title || '(无标题作品)';
@@ -517,11 +586,17 @@ export class WatchEngine {
       };
     }
 
+    const settings = this.settingsStore.get();
+    const allowlistHint =
+      settings.switches.friendInteractions && settings.switches.autoShare && settings.friendPolicy.allowlist.length > 0
+        ? `可选自主分享对象（仅从以下精确 id 中按内容相关性挑选，无合适则留空数组）：${settings.friendPolicy.allowlist.map((c) => `${c.id}(${c.displayName}${c.isGroup ? ',群' : ''})`).join('、')}`
+        : '';
+
     const system = [
       '你正在受控本地浏览器中观看抖音电脑版。请结合提供的人格卡、真实采样画面和文字信息做出客观观看决策。',
       '不要编造未看到的画面或未听到的音轨内容；看到主题不等于喜欢。',
       '必须严格输出单个 JSON 对象：',
-      '{"action":"watch_more|next|stop","summary":"80字内摘要","keyTakeaways":["要点1"],"visualHighlights":["画面要素1"],"interestTopic":"主题词(可选)","interestSignal":"like|dislike|neutral","reflection":"简短依据(可选)","shouldArchive":true}',
+      '{"action":"watch_more|next|stop","summary":"80字内摘要","keyTakeaways":["要点1"],"visualHighlights":["画面要素1"],"interestTopic":"主题词(可选)","interestSignal":"like|dislike|neutral","reflection":"简短依据(可选)","shouldArchive":true,"shouldComment":false,"shareToIds":[]}',
     ].join('\n');
 
     const prompt = [
@@ -529,6 +604,8 @@ export class WatchEngine {
       `当前作品标题：${title}`,
       `作者：${author}`,
       `播放进度：${state.video ? `${state.video.time.toFixed(1)}s / ${state.video.duration ? state.video.duration.toFixed(1) + 's' : '未知'}` : '图文作品'}`,
+      storyboardNote ? `分镜说明：${storyboardNote}` : '',
+      allowlistHint,
       commentSnippets.length > 0 ? `热门评论参考：\n${commentSnippets.slice(0, 6).map((c) => `- ${c}`).join('\n')}` : '',
     ]
       .filter(Boolean)
@@ -539,7 +616,7 @@ export class WatchEngine {
         system,
         prompt,
         frames,
-        maxTokens: 750,
+        maxTokens: 780,
         signal,
       });
       const parsed = extractJsonObject<Partial<WatchDecision>>(res.text);
@@ -565,6 +642,8 @@ export class WatchEngine {
           interestSignal: sig,
           reflection: typeof parsed.reflection === 'string' ? parsed.reflection.trim().slice(0, 300) : undefined,
           shouldArchive: parsed.shouldArchive === true,
+          shouldComment: parsed.shouldComment === true,
+          shareToIds: Array.isArray(parsed.shareToIds) ? parsed.shareToIds.map(String).filter(Boolean).slice(0, 3) : [],
         },
       };
     } catch {

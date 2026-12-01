@@ -21,6 +21,10 @@ import type { DraftStore } from '../services/draft-store.js';
 import type { ReportService } from '../services/report-service.js';
 import type { WatchEngine } from '../services/watch-engine.js';
 import type { DiagnosticsService } from '../services/diagnostics-service.js';
+import type { StoryboardService } from '../services/storyboard-service.js';
+import type { MemoryStore } from '../services/memory-store.js';
+import type { MediaService } from '../services/media-service.js';
+import type { ChatShareService } from '../services/chat-share-service.js';
 
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VALID_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -271,6 +275,120 @@ export const DOUYIN_TOOL_SPECS: ToolSpec[] = [
     description: '运行只读本机一键自检（数据目录、Edge/Chrome 浏览器、抖音会话门禁、DSH 多模态模型、设置通道及配额状态）。',
     parameters: emptyParams(),
   },
+  {
+    name: 'douyin_diagnostics_repair',
+    description: '按最近 5 分钟内自检报告返回的 reportId 执行限定修复动作（目前仅支持 reapply_silent 重新应用静默最小化设置）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        reportId: { type: 'string', minLength: 10, maxLength: 64, description: 'douyin_diagnostics 返回的 reportId。' },
+        action: { type: 'string', enum: ['reapply_silent'], description: '报告中列出的允许修复动作。' },
+      },
+      required: ['reportId', 'action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'douyin_video_zoom',
+    description: '按格放大查看最近 60 秒内分镜拼图的原始单帧画面，用于看清小字或细节；必须与当前作品 videoId 一致。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sampleId: { type: 'string', minLength: 10, maxLength: 64, description: '前次 douyin_observe 返回的 storyboard.sampleId。' },
+        cell: { type: 'integer', minimum: 1, maximum: 16, description: '分镜格编号（从 1 开始）。' },
+        videoId: { type: 'string', minLength: 1, maxLength: 80, description: '同一作品的 videoId。' },
+      },
+      required: ['sampleId', 'cell', 'videoId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'douyin_remember',
+    description: '将用户明确要求记住的事实、偏好或约定写入本机持久化记忆库（拒绝保存凭据或密钥）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', minLength: 1, maxLength: 4000, description: '需要记住的内容。' },
+        kind: { type: 'string', maxLength: 40, description: '可选记忆分类标签，默认 general。' },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'douyin_recall',
+    description: '按关键词检索本机持久化的共享记忆条目。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', maxLength: 200, description: '可选检索词，留空返回最近记忆。' },
+        limit: { type: 'integer', minimum: 1, maximum: 20, description: '返回条数上限，默认 10。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'douyin_media_status',
+    description: '只读视频音轨转写开关、所选后端及凭据配置状态（永不返回密钥原文）。',
+    parameters: emptyParams(),
+  },
+  {
+    name: 'douyin_listen',
+    description: '当音频转写开关开启时，仅录制当前播放抖音视频 1–10 秒纯音轨并转写对白（绝不录麦克风）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        seconds: { type: 'number', minimum: 1, maximum: 10, description: '录取秒数，默认 6 秒，范围 1–10。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'douyin_chat_contacts',
+    description: '读取抖音消息页当前可见个人会话和群聊的身份元数据，不读取未许可会话正文。',
+    parameters: emptyParams(),
+  },
+  {
+    name: 'douyin_chat_status',
+    description: '读取好友/群聊许可互动的开关状态、许可名单、运行状态、今日回复/分享次数及待核对收据。',
+    parameters: emptyParams(),
+  },
+  {
+    name: 'douyin_chat_start',
+    description: '按本机已勾选的许可名单启动好友/群聊自动回复，首次启动建立旧消息基线不补发历史消息。',
+    parameters: emptyParams(),
+  },
+  {
+    name: 'douyin_chat_stop',
+    description: '停止正在运行的好友/群聊自动回复轮询。',
+    parameters: emptyParams(),
+  },
+  {
+    name: 'douyin_chat_read',
+    description: '读取许可名单内指定个人会话或群聊的近期消息；名单外拒绝读取。',
+    parameters: {
+      type: 'object',
+      properties: {
+        recipientId: { type: 'string', minLength: 1, maxLength: 260, description: '由 douyin_chat_contacts 返回并已在许可名单中的会话 ID。' },
+        limit: { type: 'integer', minimum: 1, maximum: 30, description: '读取消息上限，默认 15。' },
+      },
+      required: ['recipientId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'douyin_forward_video',
+    description: '通过抖音官方分享面板将当前作品或指定公开视频转发给许可名单中的好友/群聊（同作品同收件人永久去重）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        recipientId: { type: 'string', minLength: 1, maxLength: 260, description: '许可名单中的收件人会话 ID。' },
+        url: { type: 'string', maxLength: 600, description: '可选公开视频链接；留空则分享当前正在观看的作品。' },
+      },
+      required: ['recipientId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const NATIVE_OUTPUT_SCHEMA = {
@@ -442,6 +560,10 @@ export interface ToolRegistryDeps {
   reportService: ReportService;
   watchEngine: WatchEngine;
   diagnosticsService: DiagnosticsService;
+  storyboardService: StoryboardService;
+  memoryStore: MemoryStore;
+  mediaService: MediaService;
+  chatShareService: ChatShareService;
 }
 
 function activeWorkFromState(browser: DouyinBrowserAdapter) {
@@ -556,7 +678,8 @@ export function createDouyinToolDefinitions(deps: ToolRegistryDeps): DshToolDefi
             signal,
           });
           gate = res.state.gate;
-          frames = res.frames;
+          const packed = await deps.storyboardService.packFrames(deps.getBrowser(), res.frames, signal);
+          frames = packed.frames;
           const workId = res.state.video?.id ?? res.state.imagePost?.id;
           let evidenceId: string | undefined;
           if (workId) {
@@ -583,6 +706,9 @@ export function createDouyinToolDefinitions(deps: ToolRegistryDeps): DshToolDefi
             observationSummary: res.observationSummary,
             frameCount: res.frames.length,
             evidenceId,
+            ...(packed.manifest.status === 'storyboard'
+              ? { storyboard: packed.manifest, storyboardNote: packed.summary }
+              : {}),
           };
           break;
         }
@@ -745,6 +871,100 @@ export function createDouyinToolDefinitions(deps: ToolRegistryDeps): DshToolDefi
         }
         case 'douyin_diagnostics': {
           result = { report: await deps.diagnosticsService.run(signal) };
+          break;
+        }
+        case 'douyin_diagnostics_repair': {
+          result = await deps.diagnosticsService.repair(
+            String(args.reportId),
+            args.action as 'reapply_silent',
+            signal,
+          );
+          break;
+        }
+        case 'douyin_video_zoom': {
+          const st = await deps.getBrowser().getState(signal);
+          gate = st.gate;
+          if (st.gate.loginRequired || st.gate.verificationRequired || st.gate.privateChatVisible) {
+            throw new Error(st.gate.message || '当前界面存在门禁遮挡，拒绝放大查看分镜。');
+          }
+          const zoomed = deps.storyboardService.zoom({
+            sampleId: String(args.sampleId),
+            cell: Number(args.cell),
+            videoId: String(args.videoId),
+            activeVideoId: st.video?.id ?? st.imagePost?.id ?? null,
+          });
+          frames = [zoomed.frame];
+          result = {
+            sampleId: args.sampleId,
+            videoId: zoomed.videoId,
+            cell: zoomed.cell,
+            totalCells: zoomed.totalCells,
+            note: `已提取分镜第 ${zoomed.cell}/${zoomed.totalCells} 格原始画面（不增加观看进度）。`,
+          };
+          break;
+        }
+        case 'douyin_remember': {
+          const saved = deps.memoryStore.remember(
+            String(args.content),
+            typeof args.kind === 'string' ? args.kind : 'general',
+          );
+          result = { memory: saved, totalMemories: deps.memoryStore.count() };
+          break;
+        }
+        case 'douyin_recall': {
+          const items = deps.memoryStore.recall(
+            typeof args.query === 'string' ? args.query : undefined,
+            typeof args.limit === 'number' ? args.limit : 10,
+          );
+          result = { count: items.length, memories: items };
+          break;
+        }
+        case 'douyin_media_status': {
+          result = { media: deps.mediaService.status() };
+          break;
+        }
+        case 'douyin_listen': {
+          result = await deps.mediaService.listenAndTranscribe(deps.getBrowser(), {
+            seconds: args.seconds as number | undefined,
+            signal,
+          });
+          break;
+        }
+        case 'douyin_chat_contacts': {
+          const res = await deps.chatShareService.discoverContacts(signal);
+          gate = res.gate;
+          result = res;
+          break;
+        }
+        case 'douyin_chat_status': {
+          result = { chat: deps.chatShareService.state() };
+          break;
+        }
+        case 'douyin_chat_start': {
+          result = { chat: deps.chatShareService.start() };
+          break;
+        }
+        case 'douyin_chat_stop': {
+          result = { chat: deps.chatShareService.stop() };
+          break;
+        }
+        case 'douyin_chat_read': {
+          const res = await deps.chatShareService.readAuthorizedChat(
+            String(args.recipientId),
+            typeof args.limit === 'number' ? args.limit : 15,
+            signal,
+          );
+          gate = res.gate;
+          result = res;
+          break;
+        }
+        case 'douyin_forward_video': {
+          result = await deps.chatShareService.forwardVideo({
+            recipientId: String(args.recipientId),
+            url: typeof args.url === 'string' ? args.url : undefined,
+            autonomous: false,
+            signal,
+          });
           break;
         }
         default:

@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import type {
+  AuthorizedContact,
+  AutoCommentPolicy,
   BrowserSettings,
   DouyinSettings,
   DraftStyleSettings,
   FeatureSwitches,
+  FriendInteractionPolicy,
+  MediaAudioSettings,
+  MediaBackend,
   ModelRouteSettings,
   WatchMode,
   WatchSchedulePolicy,
@@ -11,8 +16,14 @@ import type {
 } from '../types.js';
 import { writeFileAtomic } from './paths.js';
 
-export const SETTINGS_VERSION = 1;
+export const SETTINGS_VERSION = 2;
 const TIME_WINDOW_PATTERN = /^(\d{2}):(\d{2})-(\d{2}):(\d{2})$/;
+const VALID_MEDIA_BACKENDS: ReadonlySet<MediaBackend> = new Set([
+  'local-whisper',
+  'openai-compatible',
+  'mimo',
+  'minimax',
+]);
 
 export function createDefaultSettings(): DouyinSettings {
   return {
@@ -30,6 +41,11 @@ export function createDefaultSettings(): DouyinSettings {
       draftShare: true,
       assistFillComment: false,
       silentWatch: false,
+      storyboardGrid: true,
+      audioTranscribe: false,
+      autoPublicComment: false,
+      friendInteractions: false,
+      autoShare: false,
     },
     watchScope: {
       mode: 'recommend',
@@ -49,6 +65,22 @@ export function createDefaultSettings(): DouyinSettings {
       dailyMaxMinutes: 10,
       dailyMaxRequests: 30,
       dailyMaxVideos: 30,
+    },
+    autoComment: {
+      dailyLimit: 3,
+      perRunLimit: 1,
+    },
+    media: {
+      backend: 'local-whisper',
+      whisperModel: 'base',
+      whisperCommand: 'whisper',
+      customBaseUrl: '',
+      customModel: 'whisper-1',
+    },
+    friendPolicy: {
+      allowlist: [],
+      groupMentionNames: ['助手', 'AI'],
+      pollIntervalSec: 15,
     },
     draftStyle: {
       tone: '自然真诚、有观点且克制',
@@ -128,6 +160,9 @@ export interface SettingsPatch {
   switches?: Partial<FeatureSwitches>;
   watchScope?: Partial<WatchTopicScope>;
   schedule?: Partial<WatchSchedulePolicy>;
+  autoComment?: Partial<AutoCommentPolicy>;
+  media?: Partial<MediaAudioSettings>;
+  friendPolicy?: Partial<FriendInteractionPolicy>;
   draftStyle?: Partial<DraftStyleSettings>;
   model?: Partial<ModelRouteSettings>;
   browser?: Partial<BrowserSettings>;
@@ -287,12 +322,87 @@ export class SettingsStore {
           : base.browser.viewportHeight,
     };
 
+    const autoComment: AutoCommentPolicy = {
+      dailyLimit:
+        patch.autoComment?.dailyLimit !== undefined
+          ? clampInt(patch.autoComment.dailyLimit, base.autoComment.dailyLimit, 1, 20)
+          : base.autoComment.dailyLimit,
+      perRunLimit:
+        patch.autoComment?.perRunLimit !== undefined
+          ? clampInt(patch.autoComment.perRunLimit, base.autoComment.perRunLimit, 1, 3)
+          : base.autoComment.perRunLimit,
+    };
+
+    const rawBackend = patch.media?.backend ?? base.media.backend;
+    if (!VALID_MEDIA_BACKENDS.has(rawBackend)) {
+      throw new Error(`不支持的音频转写后端：${String(rawBackend)}`);
+    }
+    const media: MediaAudioSettings = {
+      backend: rawBackend,
+      whisperModel:
+        typeof patch.media?.whisperModel === 'string' && patch.media.whisperModel.trim()
+          ? patch.media.whisperModel.trim().slice(0, 40)
+          : base.media.whisperModel,
+      whisperCommand:
+        typeof patch.media?.whisperCommand === 'string' && patch.media.whisperCommand.trim()
+          ? patch.media.whisperCommand.trim().slice(0, 200)
+          : base.media.whisperCommand,
+      customBaseUrl:
+        typeof patch.media?.customBaseUrl === 'string'
+          ? patch.media.customBaseUrl.trim().slice(0, 300)
+          : base.media.customBaseUrl,
+      customModel:
+        typeof patch.media?.customModel === 'string' && patch.media.customModel.trim()
+          ? patch.media.customModel.trim().slice(0, 120)
+          : base.media.customModel,
+    };
+
+    const normalizeContacts = (raw: unknown): AuthorizedContact[] => {
+      if (!Array.isArray(raw)) return base.friendPolicy.allowlist;
+      const seen = new Set<string>();
+      const out: AuthorizedContact[] = [];
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const c = item as Partial<AuthorizedContact>;
+        const id = typeof c.id === 'string' ? c.id.trim().slice(0, 260) : '';
+        const displayName = typeof c.displayName === 'string' ? c.displayName.trim().slice(0, 120) : '';
+        if (!id || !displayName || typeof c.isGroup !== 'boolean' || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          displayName,
+          isGroup: c.isGroup,
+          identityKind: typeof c.identityKind === 'string' && c.identityKind.trim() ? c.identityKind.trim().slice(0, 40) : 'dom-binding',
+          addedAt: typeof c.addedAt === 'string' && c.addedAt ? c.addedAt : new Date().toISOString(),
+        });
+      }
+      return out;
+    };
+
+    const friendPolicy: FriendInteractionPolicy = {
+      allowlist:
+        patch.friendPolicy?.allowlist !== undefined
+          ? normalizeContacts(patch.friendPolicy.allowlist)
+          : base.friendPolicy.allowlist,
+      groupMentionNames:
+        patch.friendPolicy?.groupMentionNames !== undefined
+          ? normalizeStringList(patch.friendPolicy.groupMentionNames, 20, 40)
+          : base.friendPolicy.groupMentionNames,
+      pollIntervalSec:
+        patch.friendPolicy?.pollIntervalSec !== undefined
+          ? clampInt(patch.friendPolicy.pollIntervalSec, base.friendPolicy.pollIntervalSec, 5, 300)
+          : base.friendPolicy.pollIntervalSec,
+    };
+
     return {
       version: SETTINGS_VERSION,
       updatedAt: new Date().toISOString(),
       switches,
       watchScope,
       schedule,
+      autoComment,
+      media,
+      friendPolicy,
       draftStyle,
       model,
       browser,
@@ -320,6 +430,9 @@ export class SettingsStore {
       !sw.draftStudio
     ) {
       throw new Error(`总开关「草稿工坊」当前已关闭，无法使用「${humanLabel}」。`);
+    }
+    if (feature === 'autoShare' && !sw.friendInteractions) {
+      throw new Error(`总开关「好友与群聊许可互动」当前已关闭，无法使用「${humanLabel}」。`);
     }
   }
 }

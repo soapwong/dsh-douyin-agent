@@ -15,6 +15,11 @@ import { DraftStore } from './services/draft-store.js';
 import { ReportService } from './services/report-service.js';
 import { WatchEngine } from './services/watch-engine.js';
 import { DiagnosticsService } from './services/diagnostics-service.js';
+import { StoryboardService } from './services/storyboard-service.js';
+import { MemoryStore } from './services/memory-store.js';
+import { MediaService } from './services/media-service.js';
+import { AutoCommentService } from './services/comment-service.js';
+import { ChatShareService } from './services/chat-share-service.js';
 import { createDouyinToolDefinitions } from './plugin/tool-registry.js';
 import { createDouyinOpenCommand } from './plugin/command-registry.js';
 import { bindSettingsTransport, SettingsApiController } from './plugin/settings-transport.js';
@@ -72,11 +77,28 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
   });
 
   const personaStore = new PersonaStore(paths);
+  const memoryStore = new MemoryStore(paths.memoriesFile);
+  const storyboardService = new StoryboardService(settingsStore);
+  const mediaService = new MediaService(paths, settingsStore);
   const notesStore = new NotesStore(paths);
   const draftStore = new DraftStore({
     filePath: paths.draftsFile,
     settingsStore,
     llmBridge,
+  });
+  const commentService = new AutoCommentService({
+    filePath: paths.commentReceiptsFile,
+    settingsStore,
+    llmBridge,
+  });
+  const chatShareService = new ChatShareService({
+    shareFile: paths.shareReceiptsFile,
+    chatFile: paths.chatStateFile,
+    settingsStore,
+    getBrowser,
+    llmBridge,
+    personaStore,
+    memoryStore,
   });
   const reportService = new ReportService({
     paths,
@@ -97,6 +119,9 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
     notesStore,
     draftStore,
     reportService,
+    storyboardService,
+    commentService,
+    chatShareService,
   });
 
   let transportBinding: ReturnType<typeof bindSettingsTransport> | null = null;
@@ -108,6 +133,9 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
     browser: browserProxy,
     llmBridge,
     watchEngine,
+    mediaService,
+    commentService,
+    chatShareService,
     getTransportStatus: () =>
       transportBinding?.status() ?? { webServer: false, connectionFetch: false, connectionRpc: false },
   });
@@ -118,6 +146,10 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
     getBrowser,
     llmBridge,
     personaStore,
+    memoryStore,
+    mediaService,
+    commentService,
+    chatShareService,
     notesStore,
     draftStore,
     reportService,
@@ -136,6 +168,10 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
     reportService,
     watchEngine,
     diagnosticsService,
+    storyboardService,
+    memoryStore,
+    mediaService,
+    chatShareService,
   });
 
   const disposers: Array<(() => void) | void> = [];
@@ -147,6 +183,8 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
     (cleanupPromise ??= (async () => {
       disposed = true;
       watchEngine.stopScheduler();
+      chatShareService.stop();
+      storyboardService.clear();
       await watchEngine.stop('抖音插件正在卸载。').catch(() => {});
       lifetime.abort(new Error('抖音插件已卸载。'));
       await commandFiber?.dispose();
@@ -197,6 +235,11 @@ export { resolveRuntimePaths, ensureRuntimeDirectories, shanghaiDateString } fro
 export { SettingsStore, createDefaultSettings } from './config/settings-store.js';
 export { UsageLedger, isWithinScheduleWindows } from './config/usage-ledger.js';
 export { PersonaStore } from './services/persona-store.js';
+export { MemoryStore } from './services/memory-store.js';
+export { StoryboardService } from './services/storyboard-service.js';
+export { MediaService } from './services/media-service.js';
+export { AutoCommentService } from './services/comment-service.js';
+export { ChatShareService } from './services/chat-share-service.js';
 export { NotesStore, renderDouyinNoteMarkdown } from './services/notes-store.js';
 export { DraftStore } from './services/draft-store.js';
 export { ReportService } from './services/report-service.js';

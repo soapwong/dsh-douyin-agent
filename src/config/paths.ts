@@ -10,6 +10,7 @@ export function resolveRuntimePaths(customRoot?: string): RuntimePaths {
   );
   const configDir = path.join(rootDir, 'config');
   const personaDir = path.join(rootDir, 'persona');
+  const memoryDir = path.join(rootDir, 'memory');
   const stateDir = path.join(rootDir, 'state');
   const notesDir = path.join(rootDir, 'notes');
   const draftsDir = path.join(rootDir, 'drafts');
@@ -21,6 +22,7 @@ export function resolveRuntimePaths(customRoot?: string): RuntimePaths {
     rootDir,
     configDir,
     personaDir,
+    memoryDir,
     stateDir,
     notesDir,
     draftsDir,
@@ -28,11 +30,16 @@ export function resolveRuntimePaths(customRoot?: string): RuntimePaths {
     logsDir,
     browserProfileDir,
     settingsFile: path.join(configDir, 'settings.json'),
+    mediaEnvFile: path.join(configDir, 'media-keys.env'),
     roleCardFile: path.join(personaDir, 'role-card.md'),
     interestsFile: path.join(personaDir, 'interests.json'),
+    memoriesFile: path.join(memoryDir, 'memories.json'),
     ledgerFile: path.join(stateDir, 'ledger.json'),
     notesIndexFile: path.join(stateDir, 'notes-index.json'),
     draftsFile: path.join(draftsDir, 'drafts.json'),
+    commentReceiptsFile: path.join(stateDir, 'comment-receipts.json'),
+    shareReceiptsFile: path.join(stateDir, 'share-receipts.json'),
+    chatStateFile: path.join(stateDir, 'chat-state.json'),
     watchLogFile: path.join(logsDir, 'watch-runs.jsonl'),
   };
 }
@@ -42,6 +49,7 @@ export function ensureRuntimeDirectories(paths: RuntimePaths): void {
     paths.rootDir,
     paths.configDir,
     paths.personaDir,
+    paths.memoryDir,
     paths.stateDir,
     paths.notesDir,
     paths.draftsDir,

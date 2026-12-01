@@ -1,12 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type {
+  AuthorizedContact,
   DiagnosticsReport,
+  DouyinChatContact,
   DouyinPageState,
   DouyinSettings,
   DraftItem,
   DraftKind,
   DraftStatus,
   FeatureSwitches,
+  MediaBackend,
+  MemoryItem,
+  OutboundReceipt,
   PersonaSnapshot,
   StructuredNoteRecord,
   WatchMode,
@@ -48,6 +53,41 @@ interface StatePayload {
     catalogErrors?: Array<{ provider: string; message: string }>;
   };
   persona: PersonaSnapshot;
+  memories: MemoryItem[];
+  media: {
+    enabled: boolean;
+    backend: MediaBackend;
+    whisperModel: string;
+    whisperCommand: string;
+    customBaseUrl: string;
+    customModel: string;
+    credentials: Record<Exclude<MediaBackend, 'local-whisper'>, { configured: boolean; source: 'env' | 'file' | 'none' }>;
+  };
+  autoComments: {
+    enabled: boolean;
+    busy: boolean;
+    policy: { dailyLimit: number; perRunLimit: number };
+    daily: { date: string; attempts: number };
+    needsReview: OutboundReceipt[];
+    recent: OutboundReceipt[];
+  };
+  friends: {
+    enabled: boolean;
+    autoShareEnabled: boolean;
+    running: boolean;
+    busy: boolean;
+    lastError: string;
+    allowlist: AuthorizedContact[];
+    groupMentionNames: string[];
+    pollIntervalSec: number;
+    discoveredContacts: DouyinChatContact[];
+    pausedContacts: Record<string, string>;
+    todayReplies: number;
+    todayShares: number;
+    shareNeedsReview: OutboundReceipt[];
+    recentShares: OutboundReceipt[];
+    recentReplies: OutboundReceipt[];
+  };
   watch: {
     running: boolean;
     schedulerActive: boolean;
@@ -202,15 +242,29 @@ const styles = {
   } as React.CSSProperties,
 };
 
-type TabKey = 'overview' | 'watch' | 'persona' | 'drafts' | 'notes' | 'reports' | 'model' | 'diagnostics';
+type TabKey =
+  | 'overview'
+  | 'watch'
+  | 'persona'
+  | 'friends'
+  | 'comments'
+  | 'drafts'
+  | 'notes'
+  | 'reports'
+  | 'media'
+  | 'model'
+  | 'diagnostics';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'overview', label: '总览与开关' },
   { key: 'watch', label: '观看与时段' },
-  { key: 'persona', label: '人格与兴趣' },
+  { key: 'persona', label: '人格与记忆' },
+  { key: 'friends', label: '好友互动' },
+  { key: 'comments', label: '公开评论' },
   { key: 'drafts', label: '草稿工坊' },
   { key: 'notes', label: '结构化笔记' },
   { key: 'reports', label: '观看日报' },
+  { key: 'media', label: '音频与密钥' },
   { key: 'model', label: '模型与风格' },
   { key: 'diagnostics', label: '自检与用量' },
 ];
@@ -219,14 +273,19 @@ const SWITCH_ITEMS: Array<{
   key: keyof FeatureSwitches;
   label: string;
   desc: string;
-  group: 'core' | 'draft';
+  group: 'core' | 'interaction' | 'draft';
 }> = [
   { key: 'browserControl', label: '专用浏览器控制', desc: '通过独立持久化 Edge/Chrome 浏览抖音电脑版，隔离日常浏览器数据。', group: 'core' },
   { key: 'autoWatch', label: '允许自主刷抖音', desc: '在允许时段与每日额度内自主挑片、采样画面、停留或换片。', group: 'core' },
-  { key: 'silentWatch', label: '静默观看模式', desc: '强制网页视频保持静音，减少打扰（仍为有窗口浏览器，非无头模式）。', group: 'core' },
+  { key: 'silentWatch', label: '静默观看模式', desc: '强制网页视频静音并尝试通过 CDP 最小化窗口（不改系统音量，有登录/验证弹窗时不最小化）。', group: 'core' },
+  { key: 'storyboardGrid', label: '多帧分镜拼图', desc: '将单条视频的多帧采样拼为带编号分镜图以节省多模态 Token，可按需放大单格细节。', group: 'core' },
+  { key: 'audioTranscribe', label: '视频音轨转写（默认关闭）', desc: '仅录制当前播放视频音轨（绝不录麦克风），通过本机 Whisper 或云端 ASR 转写对白。', group: 'core' },
   { key: 'interestMemory', label: '证据型兴趣记忆', desc: '依据真实播放进度、停留与跳过行为动态更新兴趣画像，看到主题不等于喜欢。', group: 'core' },
   { key: 'structuredNotes', label: '结构化 Markdown 笔记', desc: '将高价值视频按统一模板沉淀到本地知识库目录。', group: 'core' },
   { key: 'dailyReport', label: '每日观看日报', desc: '按北京时间汇总真实观看记录与高频标签，不额外消耗模型额度。', group: 'core' },
+  { key: 'autoPublicComment', label: '自主公开评论（默认关闭）', desc: '对高兴趣作品用隔离提示词发表简短公开评论，受每日/单轮限额、同作品去重与未确认收据暂停保护。', group: 'interaction' },
+  { key: 'friendInteractions', label: '好友与群聊许可互动（默认关闭）', desc: '仅读取和回复你显式勾选的许可私信/群聊会话；群聊仅在 @ 或昵称点名时回复。', group: 'interaction' },
+  { key: 'autoShare', label: '观看中自主分享视频卡片（需开启好友互动）', desc: '观看命中高契合度视频时向许可好友/群聊转发卡片，同作品同收件人永久去重。', group: 'interaction' },
   { key: 'draftStudio', label: '草稿工坊总开关', desc: '生成公开评论、评论回复或分享推荐文案草稿，全部保留在草稿箱待人工核对。', group: 'draft' },
   { key: 'draftComment', label: '生成公开评论草稿', desc: '基于真实视频画面和标题生成克制、有信息增量的评论候选。', group: 'draft' },
   { key: 'draftReply', label: '生成评论回复草稿', desc: '针对指定评论内容生成回复候选。', group: 'draft' },
@@ -307,6 +366,23 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
   });
 
   const [roleCardDraft, setRoleCardDraft] = useState('');
+  const [memoryForm, setMemoryForm] = useState({ content: '', kind: 'general' });
+  const [commentForm, setCommentForm] = useState({ dailyLimit: '3', perRunLimit: '1' });
+  const [friendForm, setFriendForm] = useState({
+    groupMentionNamesText: '助手\nAI',
+    pollIntervalSec: '15',
+    forwardRecipientId: '',
+    forwardUrl: '',
+  });
+  const [mediaForm, setMediaForm] = useState({
+    backend: 'local-whisper' as MediaBackend,
+    whisperModel: 'base',
+    whisperCommand: 'whisper',
+    customBaseUrl: '',
+    customModel: 'whisper-1',
+    credBackend: 'openai-compatible' as Exclude<MediaBackend, 'local-whisper'>,
+    credKey: '',
+  });
   const [styleForm, setStyleForm] = useState({
     provider: '',
     model: '',
@@ -359,6 +435,24 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
           dailyMaxVideos: s.schedule.dailyMaxVideos === null ? '' : String(s.schedule.dailyMaxVideos),
         });
         setRoleCardDraft(next.persona.roleCardMarkdown);
+        setCommentForm({
+          dailyLimit: String(s.autoComment.dailyLimit),
+          perRunLimit: String(s.autoComment.perRunLimit),
+        });
+        setFriendForm((prev) => ({
+          ...prev,
+          groupMentionNamesText: s.friendPolicy.groupMentionNames.join('\n'),
+          pollIntervalSec: String(s.friendPolicy.pollIntervalSec),
+          forwardRecipientId: prev.forwardRecipientId || s.friendPolicy.allowlist[0]?.id || '',
+        }));
+        setMediaForm((prev) => ({
+          ...prev,
+          backend: s.media.backend,
+          whisperModel: s.media.whisperModel,
+          whisperCommand: s.media.whisperCommand,
+          customBaseUrl: s.media.customBaseUrl,
+          customModel: s.media.customModel,
+        }));
         setStyleForm({
           provider: s.model.provider,
           model: s.model.model,
@@ -408,6 +502,47 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
   const activeWorkTitle = state?.browser.video?.title || state?.browser.imagePost?.title || '';
   const activeWorkAuthor = state?.browser.video?.author || state?.browser.imagePost?.author || '';
   const activeWorkUrl = state?.browser.video?.url || state?.browser.imagePost?.url || '';
+  const pendingReviewCount =
+    (state?.autoComments.needsReview.length ?? 0) + (state?.friends.shareNeedsReview.length ?? 0);
+
+  const mergedContacts = (() => {
+    const map = new Map<string, { id: string; displayName: string; isGroup: boolean; identityKind: string; lastSnippet?: string; unreadCount?: number }>();
+    for (const c of state?.friends.allowlist ?? []) {
+      map.set(c.id, { id: c.id, displayName: c.displayName, isGroup: c.isGroup, identityKind: c.identityKind });
+    }
+    for (const c of state?.friends.discoveredContacts ?? []) {
+      map.set(c.id, {
+        id: c.id,
+        displayName: c.displayName,
+        isGroup: c.isGroup,
+        identityKind: c.identityKind,
+        lastSnippet: c.lastSnippet,
+        unreadCount: c.unreadCount,
+      });
+    }
+    return [...map.values()];
+  })();
+
+  function toggleAllowlistContact(contact: { id: string; displayName: string; isGroup: boolean; identityKind: string }, checked: boolean) {
+    const current = state?.friends.allowlist ?? [];
+    const nextList: AuthorizedContact[] = checked
+      ? current.some((c) => c.id === contact.id)
+        ? current
+        : [
+            ...current,
+            {
+              id: contact.id,
+              displayName: contact.displayName,
+              isGroup: contact.isGroup,
+              identityKind: contact.identityKind,
+              addedAt: new Date().toISOString(),
+            },
+          ]
+      : current.filter((c) => c.id !== contact.id);
+    void runAction(`allow:${contact.id}`, checked ? '加入许可名单' : '移出许可名单', () =>
+      api.request('/settings/update', { friendPolicy: { allowlist: nextList } }),
+    );
+  }
 
   const filteredDrafts = (state?.drafts ?? []).filter((d) => {
     if (draftFilter.kind !== 'all' && d.kind !== draftFilter.kind) return false;
@@ -460,6 +595,12 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
             ? `模型：${state.modelCatalog.model}${state.modelCatalog.supportsImages ? '（支持识图）' : ''}`
             : '模型未选择'}
         </span>
+        {state?.friends.running && <span style={styles.badge}>● 好友回复在线</span>}
+        {pendingReviewCount > 0 && (
+          <span style={{ ...styles.badge, borderColor: '#d97706', color: '#d97706' }}>
+            ▲ 待人工核对收据 {pendingReviewCount} 条
+          </span>
+        )}
       </div>
       {!state?.watch.running && state?.watch.lastRun?.stopReason && (
         <p style={styles.muted}>上次观看结束原因：{state.watch.lastRun.stopReason}</p>
@@ -522,6 +663,34 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 </span>
               </label>
             ))}
+          </section>
+
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>外发与许可互动开关（默认全部关闭）</h3>
+            {SWITCH_ITEMS.filter((i) => i.group === 'interaction').map((item) => {
+              const disabled = Boolean(busyKey) || (item.key === 'autoShare' && !switches.friendInteractions);
+              return (
+                <label
+                  key={item.key}
+                  style={{ display: 'flex', alignItems: 'flex-start', gap: 10, opacity: disabled ? 0.6 : 1, cursor: disabled ? 'not-allowed' : 'pointer' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={switches[item.key]}
+                    disabled={disabled}
+                    onChange={(e) =>
+                      void runAction(`sw:${item.key}`, '更新功能开关', () =>
+                        api.request('/settings/update', { switches: { [item.key]: e.target.checked } }),
+                      )
+                    }
+                  />
+                  <span>
+                    <strong>{item.label}</strong>
+                    <div style={styles.muted}>{item.desc}</div>
+                  </span>
+                </label>
+              );
+            })}
           </section>
 
           <section style={styles.card}>
@@ -804,6 +973,64 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
           </section>
 
           <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>本地共享记忆（共 {state?.memories.length ?? 0} 条）</h3>
+            <p style={styles.muted}>
+              可跨会话、跨工具沉淀偏好与事实记忆（自动拦截疑似 API Key/密码/Cookie）。
+            </p>
+            <div style={styles.row}>
+              <select
+                style={{ ...styles.input, width: 'auto' }}
+                value={memoryForm.kind}
+                onChange={(e) => setMemoryForm((p) => ({ ...p, kind: e.target.value }))}
+              >
+                <option value="general">通用记忆</option>
+                <option value="preference">偏好</option>
+                <option value="fact">事实</option>
+                <option value="friend">好友背景</option>
+              </select>
+              <input
+                style={{ ...styles.input, flex: '1 1 280px' }}
+                placeholder="输入一条需要长期记住的信息…"
+                value={memoryForm.content}
+                onChange={(e) => setMemoryForm((p) => ({ ...p, content: e.target.value }))}
+              />
+              <ActionButton
+                label="记住这条"
+                primary
+                disabled={Boolean(busyKey) || !memoryForm.content.trim()}
+                onClick={() =>
+                  void runAction('mem:add', '写入本地记忆', async () => {
+                    await api.request('/memory/remember', {
+                      content: memoryForm.content.trim(),
+                      kind: memoryForm.kind,
+                    });
+                    setMemoryForm((p) => ({ ...p, content: '' }));
+                  })
+                }
+              />
+            </div>
+            {state?.memories.length ? (
+              state.memories.map((m) => (
+                <div key={m.id} style={styles.card}>
+                  <div style={styles.row}>
+                    <span style={styles.badge}>{m.kind}</span>
+                    <span style={{ flex: 1 }}>{m.content}</span>
+                    <ActionButton
+                      label="删除"
+                      disabled={Boolean(busyKey)}
+                      onClick={() =>
+                        void runAction(`mem:del:${m.id}`, '删除本地记忆', () => api.request('/memory/delete', { id: m.id }))
+                      }
+                    />
+                  </div>
+                </div>
+              ))
+            ) : (
+              <p style={styles.muted}>暂无本地共享记忆。</p>
+            )}
+          </section>
+
+          <section style={styles.card}>
             <h3 style={{ margin: 0 }}>已验证兴趣画像（共 {state?.persona.interests.length ?? 0} 项）</h3>
             {state?.persona.interests.length ? (
               state.persona.interests.map((item) => (
@@ -819,6 +1046,405 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               ))
             ) : (
               <p style={styles.muted}>暂无兴趣记录；兴趣仅在真实观看并记录证据后才会动态沉淀。</p>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === 'friends' && switches && state && (
+        <div style={styles.col}>
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>好友与群聊许可互动</h3>
+            <p style={styles.muted}>
+              默认关闭。开启后仅处理下方显式勾选的许可会话：首次接管先建立基线不追回旧消息，群聊仅在被 @ 或叫到设定昵称时回复；未确认送达的会话会自动暂停防重发。
+            </p>
+            <div style={styles.row}>
+              <label style={styles.row}>
+                <input
+                  type="checkbox"
+                  checked={switches.friendInteractions}
+                  disabled={Boolean(busyKey)}
+                  onChange={(e) =>
+                    void runAction('sw:friendInteractions', '切换好友互动总开关', () =>
+                      api.request('/settings/update', { switches: { friendInteractions: e.target.checked } }),
+                    )
+                  }
+                />
+                <strong>启用好友与群聊许可互动</strong>
+              </label>
+              <label style={{ ...styles.row, opacity: switches.friendInteractions ? 1 : 0.6 }}>
+                <input
+                  type="checkbox"
+                  checked={switches.autoShare}
+                  disabled={Boolean(busyKey) || !switches.friendInteractions}
+                  onChange={(e) =>
+                    void runAction('sw:autoShare', '切换自主分享开关', () =>
+                      api.request('/settings/update', { switches: { autoShare: e.target.checked } }),
+                    )
+                  }
+                />
+                观看中自主分享视频卡片给许可好友/群聊
+              </label>
+            </div>
+            <div style={styles.row}>
+              <span style={styles.badge}>{state.friends.running ? '● 回复轮询运行中' : '○ 回复轮询已停止'}</span>
+              <span style={styles.badge}>许可会话 {state.friends.allowlist.length} 个</span>
+              <span style={styles.badge}>
+                今日回复 {state.friends.todayReplies} 条 · 今日转发 {state.friends.todayShares} 次
+              </span>
+            </div>
+            {state.friends.lastError && <p style={{ ...styles.muted, color: '#dc2626' }}>最近错误：{state.friends.lastError}</p>}
+            <div style={styles.row}>
+              <ActionButton
+                label="读取当前抖音消息会话列表"
+                primary
+                disabled={Boolean(busyKey) || !switches.browserControl}
+                onClick={() => void runAction('friends:contacts', '读取当前消息会话', () => api.request('/friends/contacts', {}))}
+              />
+              {state.friends.running ? (
+                <ActionButton
+                  label="停止好友回复服务"
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void runAction('friends:stop', '停止好友回复服务', () => api.request('/friends/stop', {}))}
+                />
+              ) : (
+                <ActionButton
+                  label="启动好友回复服务"
+                  disabled={Boolean(busyKey) || !switches.friendInteractions || state.friends.allowlist.length === 0}
+                  onClick={() => void runAction('friends:start', '启动好友回复服务', () => api.request('/friends/start', {}))}
+                />
+              )}
+            </div>
+          </section>
+
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>许可名单（需先点击上方「读取当前抖音消息会话列表」）</h3>
+            {mergedContacts.length === 0 ? (
+              <p style={styles.muted}>尚未读取到会话；请先在专用抖音窗口登录后点击「读取当前抖音消息会话列表」。</p>
+            ) : (
+              <div style={styles.col}>
+                {[
+                  { title: '个人私信会话', isGroup: false },
+                  { title: '群聊会话（仅 @ 或点名触发）', isGroup: true },
+                ].map((group) => {
+                  const list = mergedContacts.filter((c) => c.isGroup === group.isGroup);
+                  if (list.length === 0) return null;
+                  return (
+                    <div key={group.title} style={styles.col}>
+                      <strong>{group.title}</strong>
+                      {list.map((c) => {
+                        const checked = state.friends.allowlist.some((a) => a.id === c.id);
+                        return (
+                          <label key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={Boolean(busyKey)}
+                              onChange={(e) => toggleAllowlistContact(c, e.target.checked)}
+                            />
+                            <span>
+                              <strong>{c.displayName}</strong>
+                              {c.unreadCount ? `（未读 ${c.unreadCount}）` : ''}
+                              {c.lastSnippet ? <span style={styles.muted}> · {c.lastSnippet}</span> : null}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div style={styles.row}>
+              <label style={{ ...styles.col, flex: '1 1 260px' }}>
+                <span>群聊触发昵称 / 称呼（每行一个，命中 @ 或包含即回应）</span>
+                <textarea
+                  rows={2}
+                  style={styles.input}
+                  value={friendForm.groupMentionNamesText}
+                  onChange={(e) => setFriendForm((p) => ({ ...p, groupMentionNamesText: e.target.value }))}
+                />
+              </label>
+              <label style={{ ...styles.col, width: 180 }}>
+                <span>轮询间隔（秒，5–300）</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={300}
+                  style={styles.input}
+                  value={friendForm.pollIntervalSec}
+                  onChange={(e) => setFriendForm((p) => ({ ...p, pollIntervalSec: e.target.value }))}
+                />
+              </label>
+            </div>
+            <div style={styles.row}>
+              <ActionButton
+                label="保存群聊触发与轮询设置"
+                primary
+                disabled={Boolean(busyKey)}
+                onClick={() =>
+                  void runAction(
+                    'friends:savePolicy',
+                    '保存好友互动策略',
+                    () =>
+                      api.request('/settings/update', {
+                        friendPolicy: {
+                          groupMentionNames: splitLines(friendForm.groupMentionNamesText),
+                          pollIntervalSec: Number(friendForm.pollIntervalSec || 15),
+                        },
+                      }),
+                    true,
+                  )
+                }
+              />
+            </div>
+          </section>
+
+          {state.friends.allowlist.length > 0 && (
+            <section style={styles.card}>
+              <h3 style={{ margin: 0 }}>手动转发视频卡片给许可对象</h3>
+              <div style={styles.row}>
+                <select
+                  style={{ ...styles.input, width: 'auto', minWidth: 200 }}
+                  value={friendForm.forwardRecipientId || state.friends.allowlist[0]?.id || ''}
+                  onChange={(e) => setFriendForm((p) => ({ ...p, forwardRecipientId: e.target.value }))}
+                >
+                  {state.friends.allowlist.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.displayName}（{c.isGroup ? '群聊' : '好友'}）
+                    </option>
+                  ))}
+                </select>
+                <input
+                  style={{ ...styles.input, flex: '1 1 240px' }}
+                  placeholder="可选：留空则转发当前观看视频，或填写抖音视频链接"
+                  value={friendForm.forwardUrl}
+                  onChange={(e) => setFriendForm((p) => ({ ...p, forwardUrl: e.target.value }))}
+                />
+                <ActionButton
+                  label="立即转发视频卡片"
+                  disabled={Boolean(busyKey) || !switches.browserControl}
+                  onClick={() => {
+                    const targetId = friendForm.forwardRecipientId || state.friends.allowlist[0]?.id || '';
+                    if (!targetId) return;
+                    void runAction('friends:forward', '转发视频卡片', () =>
+                      api.request('/friends/forward', {
+                        recipientId: targetId,
+                        ...(friendForm.forwardUrl.trim() ? { url: friendForm.forwardUrl.trim() } : {}),
+                      }),
+                    );
+                  }}
+                />
+              </div>
+            </section>
+          )}
+
+          {Object.keys(state.friends.pausedContacts).length > 0 && (
+            <section style={{ ...styles.card, borderColor: '#d97706' }}>
+              <h3 style={{ margin: 0 }}>已暂停的会话（防重发保护）</h3>
+              {Object.entries(state.friends.pausedContacts).map(([recipientId, reason]) => {
+                const contact = state.friends.allowlist.find((c) => c.id === recipientId);
+                return (
+                  <div key={recipientId} style={styles.row}>
+                    <span style={{ flex: 1 }}>
+                      <strong>{contact?.displayName || recipientId}</strong>：{reason}
+                    </span>
+                    <ActionButton
+                      label="已核对，解除暂停"
+                      disabled={Boolean(busyKey)}
+                      onClick={() =>
+                        void runAction(`unpause:${recipientId}`, '解除会话暂停', () =>
+                          api.request('/friends/unpause', { recipientId }),
+                        )
+                      }
+                    />
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          {state.friends.shareNeedsReview.length > 0 && (
+            <section style={{ ...styles.card, borderColor: '#d97706' }}>
+              <h3 style={{ margin: 0 }}>待人工核对的分享收据（核对前禁止继续转发）</h3>
+              {state.friends.shareNeedsReview.map((r) => (
+                <div key={r.operationId} style={styles.card}>
+                  <div>
+                    <strong>→ {r.recipientName || r.recipientId}</strong> · {r.textPreview}（视频 {r.videoId}）
+                  </div>
+                  <p style={styles.muted}>{r.reason || '页面未明确确认分享结果，请到聊天窗核实。'}</p>
+                  <div style={styles.row}>
+                    <ActionButton
+                      label="已核对：确实已发送"
+                      primary
+                      disabled={Boolean(busyKey)}
+                      onClick={() =>
+                        void runAction(`shr:ok:${r.operationId}`, '确认分享收据', () =>
+                          api.request('/friends/share-resolve', { operationId: r.operationId, outcome: 'confirmed' }),
+                        )
+                      }
+                    />
+                    <ActionButton
+                      label="已核对：未发送"
+                      disabled={Boolean(busyKey)}
+                      onClick={() =>
+                        void runAction(`shr:no:${r.operationId}`, '标记分享未发送', () =>
+                          api.request('/friends/share-resolve', { operationId: r.operationId, outcome: 'not-sent' }),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>最近转发与回复审计记录</h3>
+            {state.friends.recentShares.length === 0 && state.friends.recentReplies.length === 0 ? (
+              <p style={styles.muted}>暂无好友转发或回复记录。</p>
+            ) : (
+              <div style={styles.col}>
+                {state.friends.recentShares.slice(0, 8).map((r) => (
+                  <p key={r.operationId} style={styles.muted}>
+                    [分享 · {r.status}] → {r.recipientName || r.recipientId}：{r.textPreview}
+                  </p>
+                ))}
+                {state.friends.recentReplies.slice(0, 8).map((r) => (
+                  <p key={r.operationId} style={styles.muted}>
+                    [回复 · {r.status}] → {r.recipientName || r.recipientId}：{r.textPreview}
+                  </p>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {tab === 'comments' && switches && state && (
+        <div style={styles.col}>
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>自主公开评论与发评护栏</h3>
+            <p style={styles.muted}>
+              默认关闭。开启后在自主刷抖音遇到高兴趣视频时，通过隔离提示词（仅基于当前视频画面与标题，不注入私信和密钥）发表自然短评；严格受每日/单轮上限与同作品永久去重约束，未确认送达时自动暂停等待核对。
+            </p>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={switches.autoPublicComment}
+                disabled={Boolean(busyKey)}
+                onChange={(e) =>
+                  void runAction('sw:autoPublicComment', '切换自主公开评论开关', () =>
+                    api.request('/settings/update', { switches: { autoPublicComment: e.target.checked } }),
+                  )
+                }
+              />
+              <strong>启用自主公开评论</strong>
+            </label>
+            <div style={styles.row}>
+              <span style={styles.badge}>
+                今日尝试：{state.autoComments.daily.attempts} / {state.autoComments.policy.dailyLimit} 次
+              </span>
+              <span style={styles.badge}>单轮上限：{state.autoComments.policy.perRunLimit} 次</span>
+            </div>
+            <div style={styles.row}>
+              <label style={{ ...styles.col, width: 180 }}>
+                <span>每日公开评论上限（1–20）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  style={styles.input}
+                  value={commentForm.dailyLimit}
+                  onChange={(e) => setCommentForm((p) => ({ ...p, dailyLimit: e.target.value }))}
+                />
+              </label>
+              <label style={{ ...styles.col, width: 180 }}>
+                <span>单轮最多公开评论（1–3）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={3}
+                  style={styles.input}
+                  value={commentForm.perRunLimit}
+                  onChange={(e) => setCommentForm((p) => ({ ...p, perRunLimit: e.target.value }))}
+                />
+              </label>
+            </div>
+            <div style={styles.row}>
+              <ActionButton
+                label="保存公开评论限额"
+                primary
+                disabled={Boolean(busyKey)}
+                onClick={() =>
+                  void runAction(
+                    'saveCommentPolicy',
+                    '保存公开评论限额',
+                    () =>
+                      api.request('/settings/update', {
+                        autoComment: {
+                          dailyLimit: Number(commentForm.dailyLimit || 3),
+                          perRunLimit: Number(commentForm.perRunLimit || 1),
+                        },
+                      }),
+                    true,
+                  )
+                }
+              />
+            </div>
+          </section>
+
+          {state.autoComments.needsReview.length > 0 && (
+            <section style={{ ...styles.card, borderColor: '#d97706' }}>
+              <h3 style={{ margin: 0 }}>待人工核对的公开评论收据（核对前已暂停自动评论）</h3>
+              {state.autoComments.needsReview.map((r) => (
+                <div key={r.operationId} style={styles.card}>
+                  <div>
+                    <strong>视频 {r.videoId}</strong>：{r.textPreview}
+                  </div>
+                  <p style={styles.muted}>{r.reason || '评论发布后未能回读确认，请到抖音作品页核实。'}</p>
+                  <div style={styles.row}>
+                    <ActionButton
+                      label="已核对：已发出"
+                      primary
+                      disabled={Boolean(busyKey)}
+                      onClick={() =>
+                        void runAction(`cmt:ok:${r.operationId}`, '核对评论已发出', () =>
+                          api.request('/comments/resolve', { operationId: r.operationId, outcome: 'confirmed' }),
+                        )
+                      }
+                    />
+                    <ActionButton
+                      label="已核对：未发出"
+                      disabled={Boolean(busyKey)}
+                      onClick={() =>
+                        void runAction(`cmt:no:${r.operationId}`, '核对评论未发出', () =>
+                          api.request('/comments/resolve', { operationId: r.operationId, outcome: 'not-sent' }),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>近期公开评论审计记录（{state.autoComments.recent.length} 条）</h3>
+            {state.autoComments.recent.length === 0 ? (
+              <p style={styles.muted}>暂无自主公开评论记录。</p>
+            ) : (
+              state.autoComments.recent.map((r) => (
+                <div key={r.operationId} style={styles.card}>
+                  <div style={styles.row}>
+                    <span style={styles.badge}>{r.status}</span>
+                    <strong>视频 {r.videoId}</strong>
+                  </div>
+                  <div>{r.textPreview}</div>
+                  {r.reason && <p style={styles.muted}>{r.reason}</p>}
+                </div>
+              ))
             )}
           </section>
         </div>
@@ -1081,6 +1707,164 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
         </section>
       )}
 
+      {tab === 'media' && switches && state && (
+        <div style={styles.col}>
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>视频音轨转写（ASR）</h3>
+            <p style={styles.muted}>
+              默认关闭。开启后通过页面 video.captureStream() 仅录制当前抖音视频的 1–10 秒音轨进行转写，绝不申请或录制本机麦克风，转写后自动清理临时音频文件。
+            </p>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={switches.audioTranscribe}
+                disabled={Boolean(busyKey)}
+                onChange={(e) =>
+                  void runAction('sw:audioTranscribe', '切换视频音轨转写开关', () =>
+                    api.request('/settings/update', { switches: { audioTranscribe: e.target.checked } }),
+                  )
+                }
+              />
+              <strong>启用视频音轨转写（douyin_listen）</strong>
+            </label>
+            <label style={styles.col}>
+              <span>转写后端</span>
+              <select
+                style={styles.input}
+                value={mediaForm.backend}
+                onChange={(e) => setMediaForm((p) => ({ ...p, backend: e.target.value as MediaBackend }))}
+              >
+                <option value="local-whisper">本机 Whisper CLI（离线免费，需本机已安装 whisper + ffmpeg）</option>
+                <option value="openai-compatible">OpenAI 兼容接口（自定义地址与模型）</option>
+                <option value="mimo">小米 MiMo 音频转写</option>
+                <option value="minimax">MiniMax 音频转写</option>
+              </select>
+            </label>
+            {mediaForm.backend === 'local-whisper' && (
+              <div style={styles.row}>
+                <label style={{ ...styles.col, flex: '1 1 200px' }}>
+                  <span>Whisper 模型（tiny / base / small / medium）</span>
+                  <input
+                    style={styles.input}
+                    value={mediaForm.whisperModel}
+                    onChange={(e) => setMediaForm((p) => ({ ...p, whisperModel: e.target.value }))}
+                  />
+                </label>
+                <label style={{ ...styles.col, flex: '1 1 240px' }}>
+                  <span>Whisper 命令或路径</span>
+                  <input
+                    style={styles.input}
+                    value={mediaForm.whisperCommand}
+                    onChange={(e) => setMediaForm((p) => ({ ...p, whisperCommand: e.target.value }))}
+                  />
+                </label>
+              </div>
+            )}
+            {mediaForm.backend === 'openai-compatible' && (
+              <div style={styles.row}>
+                <label style={{ ...styles.col, flex: '2 1 280px' }}>
+                  <span>自定义转写接口 URL（留空默认 OpenAI）</span>
+                  <input
+                    style={styles.input}
+                    placeholder="https://api.openai.com/v1/audio/transcriptions"
+                    value={mediaForm.customBaseUrl}
+                    onChange={(e) => setMediaForm((p) => ({ ...p, customBaseUrl: e.target.value }))}
+                  />
+                </label>
+                <label style={{ ...styles.col, flex: '1 1 180px' }}>
+                  <span>转写模型名</span>
+                  <input
+                    style={styles.input}
+                    placeholder="whisper-1"
+                    value={mediaForm.customModel}
+                    onChange={(e) => setMediaForm((p) => ({ ...p, customModel: e.target.value }))}
+                  />
+                </label>
+              </div>
+            )}
+            <div style={styles.row}>
+              <ActionButton
+                label="保存音频转写配置"
+                primary
+                disabled={Boolean(busyKey)}
+                onClick={() =>
+                  void runAction(
+                    'media:save',
+                    '保存音频转写配置',
+                    () =>
+                      api.request('/settings/update', {
+                        media: {
+                          backend: mediaForm.backend,
+                          whisperModel: mediaForm.whisperModel,
+                          whisperCommand: mediaForm.whisperCommand,
+                          customBaseUrl: mediaForm.customBaseUrl,
+                          customModel: mediaForm.customModel,
+                        },
+                      }),
+                    true,
+                  )
+                }
+              />
+            </div>
+          </section>
+
+          <section style={styles.card}>
+            <h3 style={{ margin: 0 }}>云端音频 API Key（只写不回显）</h3>
+            <p style={styles.muted}>
+              密钥保存在本机 0600 权限的 media-keys.env 中，保存后接口与页面永不回显明文；也支持通过环境变量（DOUYIN_ASR_API_KEY / XIAOMI_API_KEY / MINIMAX_API_KEY）注入。
+            </p>
+            <div style={styles.row}>
+              {(['openai-compatible', 'mimo', 'minimax'] as const).map((b) => {
+                const st = state.media.credentials[b];
+                return (
+                  <span key={b} style={styles.badge}>
+                    {b}：{st.configured ? `已配置（${st.source === 'env' ? '环境变量' : '本机凭据'}）` : '未配置'}
+                  </span>
+                );
+              })}
+            </div>
+            <div style={styles.row}>
+              <select
+                style={{ ...styles.input, width: 'auto' }}
+                value={mediaForm.credBackend}
+                onChange={(e) =>
+                  setMediaForm((p) => ({
+                    ...p,
+                    credBackend: e.target.value as Exclude<MediaBackend, 'local-whisper'>,
+                  }))
+                }
+              >
+                <option value="openai-compatible">openai-compatible (DOUYIN_ASR_API_KEY)</option>
+                <option value="mimo">mimo (XIAOMI_API_KEY)</option>
+                <option value="minimax">minimax (MINIMAX_API_KEY)</option>
+              </select>
+              <input
+                type="password"
+                autoComplete="off"
+                style={{ ...styles.input, flex: '1 1 260px' }}
+                placeholder="粘贴 API Key（保存后立即清空且永不回显）"
+                value={mediaForm.credKey}
+                onChange={(e) => setMediaForm((p) => ({ ...p, credKey: e.target.value }))}
+              />
+              <ActionButton
+                label="安全保存密钥"
+                primary
+                disabled={Boolean(busyKey) || !mediaForm.credKey.trim()}
+                onClick={() =>
+                  void runAction('media:cred', '安全保存音频 API Key', async () => {
+                    await api.request('/media/credentials', {
+                      backend: mediaForm.credBackend,
+                      apiKey: mediaForm.credKey.trim(),
+                    });
+                    setMediaForm((p) => ({ ...p, credKey: '' }));
+                  })
+                }
+              />
+            </div>
+          </section>
+        </div>
+      )}
+
       {tab === 'model' && (
         <div style={styles.col}>
           <section style={styles.card}>
@@ -1225,6 +2009,26 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 <p style={styles.muted}>
                   通过 {diagnostics.summary.pass} · 提醒 {diagnostics.summary.warning} · 失败 {diagnostics.summary.fail}
                 </p>
+                {diagnostics.repairableActions?.length > 0 && (
+                  <div style={styles.row}>
+                    {diagnostics.repairableActions.map((act) => (
+                      <ActionButton
+                        key={act.id}
+                        label={`一键修复：${act.label}`}
+                        disabled={Boolean(busyKey)}
+                        onClick={() =>
+                          void runAction(`repair:${act.id}`, act.label, async () => {
+                            const res = await api.request<{ after: DiagnosticsReport; message: string }>(
+                              '/diagnostics/repair',
+                              { reportId: diagnostics.reportId, action: act.id },
+                            );
+                            if (res.after) setDiagnostics(res.after);
+                          })
+                        }
+                      />
+                    ))}
+                  </div>
+                )}
                 {diagnostics.checks.map((c) => (
                   <div key={c.id} style={styles.card}>
                     <strong>

@@ -156,10 +156,15 @@ function createMockDouyinBrowser(): DouyinBrowserAdapter & {
       const gated = gate.loginRequired || gate.verificationRequired || gate.privateChatVisible;
       return {
         state: st,
-        frames: gated ? [] : [{ mimeType: 'image/jpeg', data: TINY_JPEG_B64, label: '第1帧', index: 1, videoId: st.video?.id ?? null }],
+        frames: gated
+          ? []
+          : [
+              { mimeType: 'image/jpeg', data: TINY_JPEG_B64, label: '第1帧', index: 1, videoId: st.video?.id ?? null, playbackTimeSec: 2 },
+              { mimeType: 'image/jpeg', data: TINY_JPEG_B64, label: '第2帧', index: 2, videoId: st.video?.id ?? null, playbackTimeSec: 5 },
+            ],
         watchedSeconds: gated ? 0 : 4.2,
         playbackProgressed: !gated,
-        observationSummary: '已采样 1 帧真实画面。',
+        observationSummary: '已采样 2 帧真实画面。',
       };
     },
     async captureScreenshot() {
@@ -176,9 +181,74 @@ function createMockDouyinBrowser(): DouyinBrowserAdapter & {
       fillCalls.push(text);
       return { filled: true, submitted: false as const, gate, message: '已填入评论框（未发送）。' };
     },
-    async applySilentMode(nextSilent) {
+    async submitPublicComment({ text }) {
+      return { outcome: 'confirmed' as const, gate, message: `已确认发表评论：${text}` };
+    },
+    async forwardVideoCard({ recipientName }) {
+      return { outcome: 'confirmed' as const, gate, message: `已向 ${recipientName} 转发视频卡片。` };
+    },
+    async composeStoryboard(frames) {
+      if (frames.length < 2) return null;
+      return {
+        frame: {
+          mimeType: 'image/jpeg' as const,
+          data: TINY_JPEG_B64,
+          label: `分镜拼图(${frames.length}帧)`,
+          index: 1,
+          videoId: frames[0]?.videoId ?? null,
+        },
+        cols: 2,
+        rows: 1,
+      };
+    },
+    async recordVideoAudio({ seconds = 5 } = {}) {
+      return {
+        audioBase64: Buffer.from('mock-audio').toString('base64'),
+        mimeType: 'audio/webm',
+        durationSec: seconds,
+        videoId: buildState().video?.id ?? null,
+        gate,
+      };
+    },
+    async listChatContacts() {
+      return {
+        gate,
+        contacts: [
+          {
+            id: 'dm:alice',
+            displayName: '好友小王',
+            isGroup: false,
+            identityKind: 'dom-binding',
+            lastSnippet: '在吗',
+            unreadCount: 1,
+          },
+          {
+            id: 'group:dev',
+            displayName: 'AI极客群',
+            isGroup: true,
+            identityKind: 'dom-binding',
+            lastSnippet: '@助手 看看这个',
+            unreadCount: 0,
+          },
+        ],
+      };
+    },
+    async readChatMessages() {
+      return { gate, found: true, messages: [] };
+    },
+    async sendChatReply() {
+      return { outcome: 'confirmed' as const, gate, message: '已确认发出回复。' };
+    },
+    async applySilentMode(nextSilent, options) {
       silent = nextSilent;
-      return { applied: true, silent };
+      const minimized = Boolean(nextSilent && options?.minimizeWindow && !gate.loginRequired && !gate.verificationRequired);
+      return {
+        applied: true,
+        silent,
+        minimized,
+        windowState: minimized ? 'minimized' : 'normal',
+        message: minimized ? '已静音并最小化窗口。' : '已更新静音状态。',
+      };
     },
     async close() {
       open = false;
@@ -187,7 +257,7 @@ function createMockDouyinBrowser(): DouyinBrowserAdapter & {
 }
 
 describe('DSH Douyin Agent Plugin E2E', () => {
-  it('registers 23 tools, per-provider model catalog, autonomous watch loop, drafts, and privacy gates', async () => {
+  it('registers 35 tools, per-provider model catalog, autonomous watch loop, drafts, and privacy gates', async () => {
     const tmp = makeTempDir('douyin-e2e-');
     const mockBrowser = createMockDouyinBrowser();
     const registeredTools = new Map<string, DshToolDefinition>();
@@ -302,7 +372,7 @@ describe('DSH Douyin Agent Plugin E2E', () => {
       assert.equal(pluginName, 'douyin-agent');
       await apply(ctx, { dataDir: tmp, browserFactory: () => mockBrowser, enableScheduler: false });
 
-      assert.equal(registeredTools.size, 23);
+      assert.equal(registeredTools.size, 35);
       assert.ok(registeredCommands.has('douyin-open'));
 
       // Check per-provider model catalog loaded WorkBuddy + DeepSeek models
@@ -378,6 +448,85 @@ describe('DSH Douyin Agent Plugin E2E', () => {
       })) as { result: { assistFill: { filled: boolean; submitted: boolean } } };
       assert.equal(fillOut.result.assistFill.filled, true);
       assert.equal(fillOut.result.assistFill.submitted, false);
+
+      // Verify v0.2.0 transport endpoints: memory, write-only media key, friend discovery, diagnostics repair
+      const memRes = await fetchHandlers.get(`${SETTINGS_API_PREFIX}/memory/remember`)!(
+        new Request(`http://127.0.0.1${SETTINGS_API_PREFIX}/memory/remember`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CSRF_HEADER]: stJson.token },
+          body: JSON.stringify({ content: '我偏好效率工具类内容', kind: 'preference' }),
+        }),
+      );
+      assert.equal(memRes.status, 200);
+
+      const mediaKeySecret = 'sk-e2e-write-only-secret-0001';
+      const credRes = await fetchHandlers.get(`${SETTINGS_API_PREFIX}/media/credentials`)!(
+        new Request(`http://127.0.0.1${SETTINGS_API_PREFIX}/media/credentials`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CSRF_HEADER]: stJson.token },
+          body: JSON.stringify({ backend: 'mimo', apiKey: mediaKeySecret }),
+        }),
+      );
+      assert.equal(credRes.status, 200);
+      const credText = await credRes.text();
+      assert.equal(credText.includes(mediaKeySecret), false);
+
+      const contactsRes = await fetchHandlers.get(`${SETTINGS_API_PREFIX}/friends/contacts`)!(
+        new Request(`http://127.0.0.1${SETTINGS_API_PREFIX}/friends/contacts`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CSRF_HEADER]: stJson.token },
+          body: JSON.stringify({}),
+        }),
+      );
+      assert.equal(contactsRes.status, 200);
+      const contactsJson = (await contactsRes.json()) as { contacts: Array<{ id: string }> };
+      assert.equal(contactsJson.contacts.length, 2);
+
+      // Enable silentWatch -> run diagnostics -> one-shot repair
+      await updFetch(
+        new Request(`http://127.0.0.1${SETTINGS_API_PREFIX}/settings/update`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CSRF_HEADER]: stJson.token },
+          body: JSON.stringify({ switches: { silentWatch: true } }),
+        }),
+      );
+      const diagRes = await fetchHandlers.get(`${SETTINGS_API_PREFIX}/diagnostics`)!(
+        new Request(`http://127.0.0.1${SETTINGS_API_PREFIX}/diagnostics`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CSRF_HEADER]: stJson.token },
+          body: JSON.stringify({}),
+        }),
+      );
+      assert.equal(diagRes.status, 200);
+      const diagJson = (await diagRes.json()) as { report: { reportId: string; repairableActions: Array<{ id: string }> } };
+      assert.ok(diagJson.report.repairableActions.some((a) => a.id === 'reapply_silent'));
+
+      const repairRes = await fetchHandlers.get(`${SETTINGS_API_PREFIX}/diagnostics/repair`)!(
+        new Request(`http://127.0.0.1${SETTINGS_API_PREFIX}/diagnostics/repair`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [CSRF_HEADER]: stJson.token },
+          body: JSON.stringify({ reportId: diagJson.report.reportId, action: 'reapply_silent' }),
+        }),
+      );
+      assert.equal(repairRes.status, 200);
+
+      // Verify douyin_observe returns storyboard manifest & douyin_video_zoom succeeds
+      const obs = (await registeredTools.get('douyin_observe')!.execute(
+        { seconds: 2 },
+        { agent: { options: { provider: 'workbuddy', model: 'wb-vision' } } },
+      )) as { result: { storyboard: { status: string; sampleId?: string; videoId?: string } } };
+      assert.equal(obs.result.storyboard.status, 'storyboard');
+      assert.ok(obs.result.storyboard.sampleId);
+      const zoomOut = (await registeredTools.get('douyin_video_zoom')!.execute(
+        {
+          sampleId: obs.result.storyboard.sampleId,
+          cell: 2,
+          videoId: obs.result.storyboard.videoId,
+        },
+        { agent: { options: { provider: 'workbuddy', model: 'wb-vision' } } },
+      )) as { images: unknown[]; result: { cell: number } };
+      assert.equal(zoomOut.result.cell, 2);
+      assert.equal(zoomOut.images.length, 1);
 
       // Privacy gate check: private chat visible blocks screenshots from reaching attachments
       const beforeImgs = savedImages;

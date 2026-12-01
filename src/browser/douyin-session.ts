@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import { chromium, type BrowserContext, type CDPSession, type Page, type Response } from 'playwright-core';
 import type {
   CapturedFrame,
+  DouyinChatContact,
+  DouyinChatMessage,
   DouyinComment,
   DouyinPageState,
   DouyinSearchCard,
@@ -86,7 +89,65 @@ export interface DouyinBrowserAdapter {
     gate: GateStatus;
     message: string;
   }>;
-  applySilentMode(silent: boolean, signal?: AbortSignal): Promise<{ applied: boolean; silent: boolean }>;
+  submitPublicComment(options: {
+    text: string;
+    expectedVideoId: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    outcome: 'confirmed' | 'uncertain' | 'not-sent';
+    gate: GateStatus;
+    message: string;
+  }>;
+  forwardVideoCard(options: {
+    recipientName: string;
+    isGroup: boolean;
+    expectedVideoId: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    outcome: 'confirmed' | 'uncertain' | 'not-sent';
+    gate: GateStatus;
+    message: string;
+  }>;
+  composeStoryboard(
+    frames: CapturedFrame[],
+    signal?: AbortSignal,
+  ): Promise<{ frame: CapturedFrame; cols: number; rows: number } | null>;
+  recordVideoAudio(options?: { seconds?: number; signal?: AbortSignal }): Promise<{
+    audioBase64: string;
+    mimeType: string;
+    durationSec: number;
+    videoId: string | null;
+    gate: GateStatus;
+  }>;
+  listChatContacts(signal?: AbortSignal): Promise<{
+    gate: GateStatus;
+    contacts: DouyinChatContact[];
+  }>;
+  readChatMessages(options: {
+    contactName: string;
+    isGroup: boolean;
+    groupMentionNames?: string[];
+    maxCount?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    gate: GateStatus;
+    found: boolean;
+    messages: DouyinChatMessage[];
+  }>;
+  sendChatReply(options: {
+    contactName: string;
+    isGroup: boolean;
+    text: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    outcome: 'confirmed' | 'uncertain' | 'not-sent';
+    gate: GateStatus;
+    message: string;
+  }>;
+  applySilentMode(
+    silent: boolean,
+    options?: { minimizeWindow?: boolean; signal?: AbortSignal },
+  ): Promise<{ applied: boolean; silent: boolean; minimized: boolean; windowState: string; message: string }>;
   getLastState(): DouyinPageState | null;
   getLastComments(): DouyinComment[];
   close(): Promise<void>;
@@ -110,6 +171,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
   private readonly settingsStore: SettingsStore;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  private imPage: Page | null = null;
   private cdpSession: CDPSession | null = null;
   private actionChain: Promise<void> = Promise.resolve();
   private cachedSearchResults: DouyinSearchCard[] = [];
@@ -239,6 +301,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
     this.context.on('close', () => {
       this.context = null;
       this.page = null;
+      this.imPage = null;
       this.cdpSession = null;
     });
 
@@ -1357,21 +1420,685 @@ export class DouyinSession implements DouyinBrowserAdapter {
     }, options.signal);
   }
 
-  async applySilentMode(silent: boolean, signal?: AbortSignal) {
+  async submitPublicComment(options: { text: string; expectedVideoId: string; signal?: AbortSignal }) {
+    const cleaned = options.text.trim().slice(0, 200);
+    if (!cleaned) throw new Error('公开评论正文不能为空。');
+
     return this.withLock(async () => {
-      if (!this.isOpen() || !this.page) return { applied: false, silent };
-      await this.syncMuteOnPage(this.page, silent);
-      return { applied: true, silent };
+      const page = await this.ensurePage(options.signal);
+      const state = await this.inspectPage(page);
+      if (state.gate.loginRequired || state.gate.verificationRequired || state.gate.privateChatVisible) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: state.gate.message || '当前界面受门禁保护，未发送评论。' };
+      }
+      const activeId = state.video?.id ?? state.imagePost?.id;
+      if (!activeId || activeId !== options.expectedVideoId) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: '作品已切换或未核实，已取消公开评论发布。' };
+      }
+
+      const composer = page
+        .locator('.comment-input-inner-container [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]')
+        .first();
+      if ((await composer.count()) === 0 || !(await composer.isVisible().catch(() => false))) {
+        const icon = page.locator('[data-e2e="feed-active-video"] [data-e2e="feed-comment-icon"], [data-e2e="feed-comment-icon"]').first();
+        if ((await icon.count()) > 0 && (await icon.isVisible().catch(() => false))) {
+          await icon.click({ timeout: 3_000 }).catch(() => {});
+          await sleep(1000, options.signal);
+        }
+      }
+
+      if ((await composer.count()) === 0 || !(await composer.isVisible().catch(() => false))) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: '未找到可见的抖音公开评论输入框，已取消。' };
+      }
+
+      // Guard: refuse if a reply-to-user banner is active so public comments never accidentally reply to someone
+      const isReplyMode = await page
+        .evaluate(() => Boolean(document.querySelector('[data-e2e="comment-reply-target"]')))
+        .catch(() => false);
+      if (isReplyMode) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: '当前评论框处于回复他人状态，未发起公开评论。' };
+      }
+
+      await composer.click({ timeout: 3_000 });
+      await page.keyboard.press('Control+A').catch(() => {});
+      await page.keyboard.insertText(cleaned);
+      await sleep(300, options.signal);
+
+      // Find explicit submit button inside comment input container
+      const clickedSubmit = await page.evaluate(() => {
+        const container = document.querySelector('.comment-input-inner-container');
+        if (!container) return false;
+        const buttons = [...container.querySelectorAll<HTMLElement>('button, span[role="button"], .commentInput-right-ct > div:last-child, .commentInput-right-ct span')];
+        const submit = buttons.find((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width < 12 || r.height < 12) return false;
+          const label = (el.textContent || el.getAttribute('aria-label') || '').trim();
+          return label === '发送' || label === '评论' || el.className.includes('submit');
+        });
+        if (submit) {
+          submit.click();
+          return true;
+        }
+        return false;
+      });
+
+      if (!clickedSubmit) {
+        await page.keyboard.press('Enter').catch(() => {});
+      }
+
+      await sleep(1800, options.signal);
+      const afterText = await composer.textContent().catch(() => '');
+      const visibleInList = await page
+        .evaluate((needle) => {
+          const items = [...document.querySelectorAll('[data-e2e="comment-item"]')];
+          return items.some((el) => (el.textContent || '').includes(needle));
+        }, cleaned.slice(0, 24))
+        .catch(() => false);
+
+      const postGate = await this.inspectPage(page);
+      if (visibleInList || (!afterText?.trim() && !postGate.gate.verificationRequired && !postGate.gate.loginRequired)) {
+        return { outcome: 'confirmed' as const, gate: postGate.gate, message: '已确认公开评论发布。' };
+      }
+      return {
+        outcome: 'uncertain' as const,
+        gate: postGate.gate,
+        message: '已触发提交但未能回读确认评论送达，已暂停后续自动评论并保留待人工核对收据。',
+      };
+    }, options.signal);
+  }
+
+  async forwardVideoCard(options: {
+    recipientName: string;
+    isGroup: boolean;
+    expectedVideoId: string;
+    signal?: AbortSignal;
+  }) {
+    return this.withLock(async () => {
+      const page = await this.ensurePage(options.signal);
+      const state = await this.inspectPage(page);
+      if (state.gate.loginRequired || state.gate.verificationRequired || state.gate.privateChatVisible) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: state.gate.message || '当前存在门禁遮挡，未执行分享。' };
+      }
+      const activeId = state.video?.id ?? state.imagePost?.id;
+      if (!activeId || activeId !== options.expectedVideoId) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: '当前播放作品与目标作品不一致，未执行分享。' };
+      }
+
+      const shareIcon = page
+        .locator('[data-e2e="feed-active-video"] [data-e2e="video-player-share"], [data-e2e="video-player-share"]')
+        .first();
+      if ((await shareIcon.count()) === 0 || !(await shareIcon.isVisible().catch(() => false))) {
+        return { outcome: 'not-sent' as const, gate: state.gate, message: '未找到抖音官方分享入口按钮。' };
+      }
+
+      await shareIcon.hover({ timeout: 3_000 }).catch(() => {});
+      await shareIcon.click({ timeout: 3_000 }).catch(() => {});
+      await sleep(900, options.signal);
+
+      const sendResult = await page.evaluate(
+        ({ name, isGroup }) => {
+          const panel = [...document.querySelectorAll('[data-e2e="video-share-container"], .lC5eOSqy')].find((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 80 && r.height > 80;
+          });
+          if (!panel) return { status: 'no-panel' as const };
+
+          const rows = [...panel.querySelectorAll<HTMLElement>('.otFjqQEX, [data-e2e="share-friend-row"], [data-e2e="share-group-row"]')];
+          const matched = rows.filter((row) => {
+            const rowName = (
+              row.querySelector('.EnYt_IKl, [data-e2e="share-friend-name"], [data-e2e="share-group-name"]')?.textContent ||
+              row.textContent ||
+              ''
+            ).trim();
+            const rowIsGroup =
+              row.getAttribute('data-is-group') === 'true' ||
+              row.getAttribute('data-e2e') === 'share-group-row' ||
+              Boolean(row.querySelector('[data-e2e="group-avatar"], [class*="GroupAvatar"]'));
+            return rowName.includes(name) && rowIsGroup === isGroup;
+          });
+          if (matched.length === 0) return { status: 'not-found' as const };
+          if (matched.length > 1) return { status: 'ambiguous' as const };
+          const targetRow = matched[0]!;
+          const btn = targetRow.querySelector<HTMLElement>('.xu0OjnsQ, [data-e2e="share-friend-send"], [data-e2e="share-group-send"], button');
+          if (!btn) return { status: 'no-button' as const };
+          if ((btn.textContent || '').includes('已分享') || (btn.textContent || '').includes('已发送')) {
+            return { status: 'already-sent' as const };
+          }
+          btn.click();
+          return { status: 'clicked' as const };
+        },
+        { name: options.recipientName, isGroup: options.isGroup },
+      );
+
+      if (sendResult.status !== 'clicked' && sendResult.status !== 'already-sent') {
+        const reasons: Record<string, string> = {
+          'no-panel': '未能打开抖音分享好友面板。',
+          'not-found': `分享面板中未找到许可对象「${options.recipientName}」。`,
+          ambiguous: `分享面板存在多个同名候选「${options.recipientName}」，为防误发已中止。`,
+          'no-button': '未定位到该收件人的发送按钮。',
+        };
+        return { outcome: 'not-sent' as const, gate: state.gate, message: reasons[sendResult.status] || '未发起分享。' };
+      }
+
+      if (sendResult.status === 'already-sent') {
+        return { outcome: 'confirmed' as const, gate: state.gate, message: `面板显示已向「${options.recipientName}」发送过该作品。` };
+      }
+
+      await sleep(1200, options.signal);
+      const confirmed = await page
+        .evaluate((name) => {
+          const panel = document.querySelector('[data-e2e="video-share-container"], .lC5eOSqy');
+          if (!panel) return false;
+          const rows = [...panel.querySelectorAll('.otFjqQEX, [data-e2e="share-friend-row"], [data-e2e="share-group-row"]')];
+          const row = rows.find((r) => (r.textContent || '').includes(name));
+          return Boolean(row && /(?:已分享|已发送)/.test(row.textContent || ''));
+        }, options.recipientName)
+        .catch(() => false);
+
+      return {
+        outcome: confirmed ? ('confirmed' as const) : ('uncertain' as const),
+        gate: (await this.inspectPage(page)).gate,
+        message: confirmed
+          ? `已确认通过官方面板将作品分享给「${options.recipientName}」。`
+          : `已点击分享给「${options.recipientName}」但未能确认回执，已留待人工核对，不会自动重发。`,
+      };
+    }, options.signal);
+  }
+
+  async composeStoryboard(frames: CapturedFrame[], signal?: AbortSignal) {
+    if (frames.length < 2) return null;
+    return this.withLock(async () => {
+      if (!this.isOpen() || !this.page) return null;
+      const inputs = frames.slice(0, 6).map((f, idx) => ({
+        dataUrl: `data:${f.mimeType};base64,${f.data}`,
+        badge: `[${idx + 1}]${f.playbackTimeSec !== null && f.playbackTimeSec !== undefined ? ` ${f.playbackTimeSec}s` : ''}`,
+      }));
+
+      const composed = await this.page.evaluate(async (items) => {
+        const imgs = await Promise.all(
+          items.map(
+            (item) =>
+              new Promise<{ img: HTMLImageElement; badge: string } | null>((resolve) => {
+                const img = new Image();
+                img.onload = () => resolve({ img, badge: item.badge });
+                img.onerror = () => resolve(null);
+                img.src = item.dataUrl;
+              }),
+          ),
+        );
+        const valid = imgs.filter((x): x is { img: HTMLImageElement; badge: string } => Boolean(x && x.img.naturalWidth > 0));
+        if (valid.length < 2) return null;
+
+        const cols = valid.length <= 2 ? 2 : valid.length <= 4 ? 2 : 3;
+        const rows = Math.ceil(valid.length / cols);
+        const first = valid[0]!.img;
+        const aspect = first.naturalWidth / Math.max(1, first.naturalHeight);
+        // Keep total pixel budget around ~480,000 pixels for fast & cost-efficient VLM tokenization
+        const targetPixels = 480_000;
+        const cellPixels = targetPixels / (cols * rows);
+        const cellH = Math.max(160, Math.min(420, Math.round(Math.sqrt(cellPixels / Math.max(0.4, Math.min(2.2, aspect))))));
+        const cellW = Math.max(140, Math.min(480, Math.round(cellH * Math.max(0.45, Math.min(2.0, aspect)))));
+        const gap = 6;
+        const headerH = 22;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = cols * cellW + (cols + 1) * gap;
+        canvas.height = rows * (cellH + headerH) + (rows + 1) * gap;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+
+        ctx.fillStyle = '#121212';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        for (let i = 0; i < valid.length; i++) {
+          const col = i % cols;
+          const row = Math.floor(i / cols);
+          const x = gap + col * (cellW + gap);
+          const y = gap + row * (cellH + headerH + gap);
+
+          // Draw badge header bar
+          ctx.fillStyle = '#242424';
+          ctx.fillRect(x, y, cellW, headerH);
+          ctx.fillStyle = '#f8fafc';
+          ctx.font = 'bold 13px sans-serif';
+          ctx.fillText(valid[i]!.badge, x + 6, y + 15);
+
+          // Letterbox-fit image inside cell
+          const img = valid[i]!.img;
+          const scale = Math.min(cellW / img.naturalWidth, cellH / img.naturalHeight);
+          const dw = Math.round(img.naturalWidth * scale);
+          const dh = Math.round(img.naturalHeight * scale);
+          const dx = x + Math.floor((cellW - dw) / 2);
+          const dy = y + headerH + Math.floor((cellH - dh) / 2);
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(x, y + headerH, cellW, cellH);
+          ctx.drawImage(img, dx, dy, dw, dh);
+        }
+
+        const encoded = canvas.toDataURL('image/jpeg', 0.78);
+        canvas.width = 0;
+        canvas.height = 0;
+        if (!encoded.startsWith('data:image/jpeg;base64,')) return null;
+        return {
+          data: encoded.slice('data:image/jpeg;base64,'.length),
+          cols,
+          rows,
+        };
+      }, inputs);
+
+      if (!composed) return null;
+      return {
+        frame: {
+          mimeType: 'image/jpeg' as const,
+          data: composed.data,
+          label: `分镜拼图（${frames.length} 格）`,
+          videoId: frames[0]?.videoId ?? null,
+          timestampMs: Date.now(),
+        },
+        cols: composed.cols,
+        rows: composed.rows,
+      };
     }, signal);
+  }
+
+  async recordVideoAudio(options: { seconds?: number; signal?: AbortSignal } = {}) {
+    const seconds = Math.max(1, Math.min(10, options.seconds ?? 6));
+    return this.withLock(async () => {
+      const page = await this.ensurePage(options.signal);
+      const state = await this.inspectPage(page);
+      if (state.gate.loginRequired || state.gate.verificationRequired) {
+        throw new Error(state.gate.message || '当前界面存在登录或验证门禁，未录制视频音轨。');
+      }
+      if (state.pageKind !== 'video' || !state.video) {
+        throw new Error('当前页面没有正在播放的抖音视频，无法采集音轨。');
+      }
+
+      const recorded = await page.evaluate(async (durationSec) => {
+        const videos = [...document.querySelectorAll('video')]
+          .filter((v) => {
+            const r = v.getBoundingClientRect();
+            return r.width >= 100 && r.height >= 100 && v.readyState >= 2;
+          })
+          .sort((a, b) => {
+            const ra = a.getBoundingClientRect();
+            const rb = b.getBoundingClientRect();
+            return rb.width * rb.height - ra.width * ra.height;
+          });
+        const video = videos[0] as (HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream }) | undefined;
+        if (!video) return { ok: false, error: '未找到可用的视频播放器元素。' };
+
+        if (video.paused) {
+          await video.play().catch(() => {});
+        }
+
+        const captureFn = video.captureStream || video.mozCaptureStream;
+        if (typeof captureFn !== 'function') {
+          return { ok: false, error: '当前浏览器不支持从视频元素提取音轨（captureStream 不可用）。' };
+        }
+        const stream = captureFn.call(video);
+        const audioTracks = stream.getAudioTracks();
+        if (audioTracks.length === 0) {
+          return { ok: false, error: '当前视频未检测到可录制的音频轨道（可能无声或受跨域保护）。' };
+        }
+        const audioOnlyStream = new MediaStream(audioTracks);
+        const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : '';
+        const recorder = mime ? new MediaRecorder(audioOnlyStream, { mimeType: mime }) : new MediaRecorder(audioOnlyStream);
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+
+        const done = new Promise<void>((resolve) => {
+          recorder.onstop = () => resolve();
+        });
+        recorder.start(250);
+        await new Promise((resolve) => setTimeout(resolve, durationSec * 1000));
+        if (recorder.state !== 'inactive') recorder.stop();
+        await done;
+        audioTracks.forEach((t) => t.stop());
+
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size === 0) return { ok: false, error: '录取到的音轨为空（可能处于静音编码或无声片段）。' };
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+        return {
+          ok: true,
+          audioBase64: btoa(binary),
+          mimeType: blob.type || 'audio/webm',
+        };
+      }, seconds);
+
+      if (!recorded.ok || !recorded.audioBase64) {
+        throw new Error(recorded.error || '采集抖音视频音轨失败。');
+      }
+
+      return {
+        audioBase64: recorded.audioBase64,
+        mimeType: recorded.mimeType || 'audio/webm',
+        durationSec: seconds,
+        videoId: state.video.id,
+        gate: state.gate,
+      };
+    }, options.signal);
+  }
+
+  private async ensureImPage(signal?: AbortSignal): Promise<Page> {
+    await this.ensurePage(signal);
+    if (!this.context) throw new Error('专用浏览器上下文尚未就绪。');
+    if (this.imPage && !this.imPage.isClosed()) return this.imPage;
+    const im = await this.context.newPage();
+    await im.goto(DOUYIN_RECOMMEND_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await sleep(1600, signal);
+    // Keep background video paused on IM page so it consumes zero audio/bandwidth
+    await im.evaluate(() => {
+      for (const v of document.querySelectorAll('video')) v.pause();
+    }).catch(() => {});
+    this.imPage = im;
+    return im;
+  }
+
+  private async ensureImDialogOpen(im: Page, signal?: AbortSignal): Promise<GateStatus> {
+    const gate = (await this.inspectPage(im)).gate;
+    if (gate.loginRequired || gate.verificationRequired) return gate;
+
+    const dialog = im.locator('[data-e2e="im-dialog"]').first();
+    if ((await dialog.count()) === 0 || !(await dialog.isVisible().catch(() => false))) {
+      const entry = im.locator('[data-e2e="im-entry"]').first();
+      if ((await entry.count()) > 0 && (await entry.isVisible().catch(() => false))) {
+        await entry.click({ timeout: 3_000 }).catch(() => {});
+        await sleep(1200, signal);
+      }
+    }
+    return (await this.inspectPage(im)).gate;
+  }
+
+  async listChatContacts(signal?: AbortSignal) {
+    return this.withLock(async () => {
+      const im = await this.ensureImPage(signal);
+      const gate = await this.ensureImDialogOpen(im, signal);
+      if (gate.loginRequired || gate.verificationRequired) {
+        return { gate, contacts: [] };
+      }
+
+      const rawContacts = await im.evaluate(() => {
+        const dialog = document.querySelector('[data-e2e="im-dialog"]');
+        if (!dialog) return [];
+        const items = [...dialog.querySelectorAll<HTMLElement>('[data-e2e="conversation-item"]')];
+        const out: Array<{
+          nativeId: string;
+          displayName: string;
+          isGroup: boolean;
+          lastSnippet: string;
+          unreadCount: number;
+        }> = [];
+        for (const row of items) {
+          const texts = [...row.querySelectorAll('span, div, p')]
+            .filter((el) => el.childElementCount === 0)
+            .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+          const displayName = texts[0] || '';
+          if (!displayName) continue;
+          const isGroup =
+            row.getAttribute('data-is-group') === 'true' ||
+            Boolean(row.querySelector('[data-e2e="group-avatar"], [class*="GroupAvatar"]')) ||
+            /\(\d+\)$/.test(displayName);
+          const nativeId =
+            row.getAttribute('data-conversation-id') ||
+            row.getAttribute('data-user-id') ||
+            row.getAttribute('data-e2e-cid') ||
+            '';
+          const badgeText = (row.querySelector('[class*="badge"], [data-e2e="unread-count"]')?.textContent || '').trim();
+          const unreadCount = /^\d+$/.test(badgeText) ? Number(badgeText) : 0;
+          const lastSnippet = texts.slice(1).join(' ').slice(0, 120);
+          out.push({ nativeId, displayName: displayName.slice(0, 100), isGroup, lastSnippet, unreadCount });
+          if (out.length >= 40) break;
+        }
+        return out;
+      });
+
+      const contacts: DouyinChatContact[] = rawContacts.map((item) => {
+        const identityKind = item.nativeId ? 'platform-id' : 'name-kind-binding';
+        const seed = `${item.isGroup ? 'group' : 'direct'}\0${item.nativeId || item.displayName}`;
+        const id = `conv:${createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 24)}`;
+        return {
+          id,
+          displayName: item.displayName,
+          isGroup: item.isGroup,
+          identityKind,
+          lastSnippet: item.lastSnippet,
+          unreadCount: item.unreadCount,
+        };
+      });
+
+      return { gate, contacts };
+    }, signal);
+  }
+
+  async readChatMessages(options: {
+    contactName: string;
+    isGroup: boolean;
+    groupMentionNames?: string[];
+    maxCount?: number;
+    signal?: AbortSignal;
+  }) {
+    const maxCount = Math.max(1, Math.min(30, options.maxCount ?? 15));
+    return this.withLock(async () => {
+      const im = await this.ensureImPage(options.signal);
+      const gate = await this.ensureImDialogOpen(im, options.signal);
+      if (gate.loginRequired || gate.verificationRequired) {
+        return { gate, found: false, messages: [] };
+      }
+
+      const clicked = await im.evaluate(
+        ({ name, isGroup }) => {
+          const dialog = document.querySelector('[data-e2e="im-dialog"]');
+          if (!dialog) return false;
+          const rows = [...dialog.querySelectorAll<HTMLElement>('[data-e2e="conversation-item"]')];
+          const match = rows.find((row) => {
+            const title = (row.textContent || '').trim();
+            const rowGroup =
+              row.getAttribute('data-is-group') === 'true' ||
+              Boolean(row.querySelector('[data-e2e="group-avatar"], [class*="GroupAvatar"]'));
+            return title.includes(name) && rowGroup === isGroup;
+          });
+          if (!match) return false;
+          match.click();
+          return true;
+        },
+        { name: options.contactName, isGroup: options.isGroup },
+      );
+
+      if (!clicked) return { gate, found: false, messages: [] };
+      await sleep(900, options.signal);
+
+      const mentionTokens = (options.groupMentionNames ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean);
+      const rawMessages = await im.evaluate(
+        ({ limit, mentions }) => {
+          const dialog = document.querySelector('[data-e2e="im-dialog"]');
+          if (!dialog) return [];
+          const boxes = [...dialog.querySelectorAll<HTMLElement>('[data-e2e="message-item"], [class*="MessageBox"]')];
+          const out: Array<{
+            direction: 'incoming' | 'outgoing' | 'unknown';
+            senderName: string;
+            text: string;
+            timeText: string;
+            mentionsSelf: boolean;
+            sharedVideoUrl?: string;
+          }> = [];
+          for (const box of boxes.slice(-limit)) {
+            const cls = box.className || '';
+            const direction =
+              /self|right|outgoing|mine/i.test(cls)
+                ? ('outgoing' as const)
+                : /other|left|incoming/i.test(cls)
+                  ? ('incoming' as const)
+                  : ('incoming' as const);
+            const senderName = (
+              box.querySelector('[data-e2e="message-sender"], [data-e2e="sender-name"], [class*="avatarName"]')?.textContent || ''
+            ).trim();
+            const text = (box.innerText || box.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+            if (!text) continue;
+            const link = box.querySelector<HTMLAnchorElement>('a[href*="/video/"]');
+            const sharedVideoUrl = link?.href || undefined;
+            const lower = text.toLowerCase();
+            const mentionsSelf = mentions.some((m) => lower.includes(`@${m}`) || lower.includes(`＠${m}`) || lower.includes(m));
+            out.push({
+              direction,
+              senderName: senderName || (direction === 'outgoing' ? '我' : '对方'),
+              text,
+              timeText: '',
+              mentionsSelf,
+              sharedVideoUrl,
+            });
+          }
+          return out;
+        },
+        { limit: maxCount, mentions: mentionTokens },
+      );
+
+      const messages: DouyinChatMessage[] = rawMessages.map((m, idx) => ({
+        messageId: `msg:${createHash('sha256').update(`${options.contactName}\0${m.direction}\0${m.senderName}\0${m.text}\0${idx}`).digest('hex').slice(0, 24)}`,
+        ...m,
+      }));
+      return { gate, found: true, messages };
+    }, options.signal);
+  }
+
+  async sendChatReply(options: { contactName: string; isGroup: boolean; text: string; signal?: AbortSignal }) {
+    const cleaned = options.text.trim().slice(0, 400);
+    if (!cleaned) throw new Error('回复正文不能为空。');
+
+    return this.withLock(async () => {
+      const im = await this.ensureImPage(options.signal);
+      const gate = await this.ensureImDialogOpen(im, options.signal);
+      if (gate.loginRequired || gate.verificationRequired) {
+        return { outcome: 'not-sent' as const, gate, message: gate.message || '消息页需要登录或验证。' };
+      }
+
+      const opened = await im.evaluate(
+        ({ name, isGroup }) => {
+          const dialog = document.querySelector('[data-e2e="im-dialog"]');
+          if (!dialog) return false;
+          const rows = [...dialog.querySelectorAll<HTMLElement>('[data-e2e="conversation-item"]')];
+          const match = rows.find((row) => {
+            const title = (row.textContent || '').trim();
+            const rowGroup =
+              row.getAttribute('data-is-group') === 'true' ||
+              Boolean(row.querySelector('[data-e2e="group-avatar"], [class*="GroupAvatar"]'));
+            return title.includes(name) && rowGroup === isGroup;
+          });
+          if (!match) return false;
+          match.click();
+          return true;
+        },
+        { name: options.contactName, isGroup: options.isGroup },
+      );
+
+      if (!opened) {
+        return { outcome: 'not-sent' as const, gate, message: `消息列表中未定位到许可会话「${options.contactName}」。` };
+      }
+      await sleep(700, options.signal);
+
+      const input = im.locator('[data-e2e="im-dialog"] [contenteditable="true"], [data-e2e="im-dialog"] textarea').first();
+      if ((await input.count()) === 0 || !(await input.isVisible().catch(() => false))) {
+        return { outcome: 'not-sent' as const, gate, message: '未找到消息输入框。' };
+      }
+
+      await input.click({ timeout: 3_000 });
+      await im.keyboard.insertText(cleaned);
+      await sleep(250, options.signal);
+      await im.keyboard.press('Enter');
+      await sleep(1400, options.signal);
+
+      const confirmed = await im
+        .evaluate((snippet) => {
+          const dialog = document.querySelector('[data-e2e="im-dialog"]');
+          if (!dialog) return false;
+          const failed = dialog.querySelector('[class*="sendFail"], [data-e2e="message-failed"]');
+          if (failed) return false;
+          return (dialog.textContent || '').includes(snippet);
+        }, cleaned.slice(0, 24))
+        .catch(() => false);
+
+      return {
+        outcome: confirmed ? ('confirmed' as const) : ('uncertain' as const),
+        gate,
+        message: confirmed ? `已向「${options.contactName}」发送回复并回读确认。` : `已触发发送给「${options.contactName}」，但未能确认送达，已暂停不自动重发。`,
+      };
+    }, options.signal);
+  }
+
+  async applySilentMode(silent: boolean, options: { minimizeWindow?: boolean; signal?: AbortSignal } = {}) {
+    return this.withLock(async () => {
+      if (!this.isOpen() || !this.page) {
+        return { applied: false, silent, minimized: false, windowState: 'closed', message: '专用浏览器未打开，已保存静默设置，下次打开生效。' };
+      }
+      await this.syncMuteOnPage(this.page, silent);
+      const state = await this.inspectPage(this.page);
+
+      if (!silent || options.minimizeWindow === false) {
+        return { applied: true, silent, minimized: false, windowState: 'normal', message: silent ? '已开启网页静音。' : '已关闭静默静音模式。' };
+      }
+      if (state.gate.loginRequired || state.gate.verificationRequired) {
+        return { applied: true, silent, minimized: false, windowState: 'normal', message: '已开启网页静音；当前存在登录或安全验证，暂不最小化窗口。' };
+      }
+
+      try {
+        const cdp = await this.getCdpSession(this.page);
+        const { targetInfo } = (await cdp.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
+        const { windowId, bounds } = (await cdp.send('Browser.getWindowForTarget', {
+          targetId: targetInfo.targetId,
+        })) as { windowId: number; bounds: { windowState?: string } };
+
+        if (bounds?.windowState === 'fullscreen') {
+          return { applied: true, silent, minimized: false, windowState: 'fullscreen', message: '窗口当前为全屏状态，已静音但保留用户全屏状态。' };
+        }
+        if (bounds?.windowState === 'minimized') {
+          return { applied: true, silent, minimized: true, windowState: 'minimized', message: '专用窗口已处于静默最小化状态。' };
+        }
+
+        await cdp.send('Browser.setWindowBounds', {
+          windowId,
+          bounds: { windowState: 'minimized' },
+        });
+        const verify = (await cdp.send('Browser.getWindowForTarget', {
+          targetId: targetInfo.targetId,
+        })) as { bounds: { windowState?: string } };
+        const confirmed = verify?.bounds?.windowState === 'minimized';
+        return {
+          applied: true,
+          silent,
+          minimized: confirmed,
+          windowState: verify?.bounds?.windowState || 'unknown',
+          message: confirmed ? '已开启静音并将专用窗口最小化（仍为有窗口 Edge，非无头模式）。' : '已开启静音，但未能确认窗口最小化状态。',
+        };
+      } catch (err) {
+        return {
+          applied: true,
+          silent,
+          minimized: false,
+          windowState: 'unknown',
+          message: `已开启静音；窗口最小化未生效（${err instanceof Error ? err.message : String(err)}）。`,
+        };
+      }
+    }, options.signal);
   }
 
   async close(): Promise<void> {
     const cdp = this.cdpSession;
+    const im = this.imPage;
     const ctx = this.context;
     this.cdpSession = null;
+    this.imPage = null;
     this.context = null;
     this.page = null;
     if (cdp) await cdp.detach().catch(() => {});
+    if (im && !im.isClosed()) await im.close().catch(() => {});
     if (ctx) await ctx.close().catch(() => {});
   }
 }
