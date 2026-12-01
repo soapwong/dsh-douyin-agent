@@ -1,0 +1,94 @@
+{
+  "name": "dsh-douyin-agent",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DeepSeek Harness 原生抖音（Douyin）自主观看、多模态画面采样、人格兴趣记忆、结构化笔记、每日简报与草稿工坊插件",
+  "license": "MIT",
+  "author": "soapwong",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/soapwong/dsh-douyin-agent.git"
+  },
+  "homepage": "https://github.com/soapwong/dsh-douyin-agent#readme",
+  "bugs": {
+    "url": "https://github.com/soapwong/dsh-douyin-agent/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "douyin",
+    "browser-automation",
+    "persona",
+    "interest-memory",
+    "draft-studio",
+    "playwright"
+  ],
+  "engines": {
+    "node": ">=22.13",
+    "dsh": ">=0.2.0-rc.2 <0.3.0-0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./dist/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "cordis.patch.yml",
+    "locale/",
+    "skill/SKILL.md",
+    "scripts/install-local.ps1",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => { fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('dist-test', { recursive: true, force: true }); })\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build:server": "tsc -p tsconfig.json",
+    "build:client": "node scripts/build-client.mjs",
+    "build": "npm run clean && npm run build:server && npm run build:client",
+    "prepare": "npm run build",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "check": "npm run typecheck && npm run test"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": ">=0.2.0-rc.2 <0.3.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh": {
+      "optional": true
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

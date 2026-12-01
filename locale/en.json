@@ -1,0 +1,16 @@
+{
+  "plugin": {
+    "title": "Douyin Agent",
+    "subtitle": "Controlled local browser Douyin watching, vision sampling, persona & interest memory, structured notes, daily digest, and draft studio"
+  },
+  "tabs": {
+    "overview": "Switches & Status",
+    "watch": "Watch & Schedule",
+    "persona": "Persona & Interests",
+    "drafts": "Draft Studio",
+    "notes": "Structured Notes",
+    "reports": "Daily Digest",
+    "model": "Model & Style",
+    "diagnostics": "Diagnostics & Usage"
+  }
+}
