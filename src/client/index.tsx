@@ -37,11 +37,30 @@ const PREFIX = '/api/douyin-agent';
 const RPC_CHANNEL = '/douyin-agent-settings';
 const CSRF_HEADER = 'x-douyin-csrf-token';
 
+interface WatchEventItem {
+  id: string;
+  timestamp: string;
+  kind: 'phase' | 'decision' | 'skip' | 'error' | 'note' | 'draft' | 'audio';
+  phase?: string;
+  videoId?: string;
+  title?: string;
+  message: string;
+  noteId?: string;
+}
+
 interface StatePayload {
   token?: string;
   today: string;
   settings: DouyinSettings;
   browser: DouyinPageState;
+  readiness?: {
+    browserReady?: boolean;
+    profileInitialized?: boolean;
+    modelConfigured?: boolean;
+    supportsImages?: boolean | null;
+    blockedReason?: string;
+    pendingReceipts?: number;
+  };
   modelCatalog: {
     available: boolean;
     configured: boolean;
@@ -95,6 +114,9 @@ interface StatePayload {
     lastRun: WatchRunSummary | null;
     blockedReason: string;
     nextCheckAt: string | null;
+    currentPhase?: string;
+    currentWork?: { videoId?: string; title?: string; author?: string; url?: string } | null;
+    recentEvents?: WatchEventItem[];
   };
   scheduleWindow: { allowed: boolean; reason: string; date: string };
   quota: { ok: boolean; reason: string };
@@ -143,7 +165,7 @@ function createApiClient(rpc?: TransportRpc) {
       throw new Error('请先点击「刷新状态」获取当前会话令牌。');
     }
 
-    const signal = AbortSignal.timeout(route === '/watch/start' ? 180_000 : 30_000);
+    const signal = AbortSignal.timeout(30_000);
     let status = 200;
     let payload: any;
 
@@ -194,6 +216,23 @@ function splitLines(text: string): string[] {
     .split(/[\n,;，；]+/)
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+function safeExternalUrl(url?: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (!globalThis.navigator?.clipboard?.writeText) {
+    throw new Error('当前环境不支持剪贴板 API，请手动选中文本复制。');
+  }
+  await globalThis.navigator.clipboard.writeText(text);
 }
 
 const styles = {
@@ -343,9 +382,11 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
   const [api] = useState(() => createApiClient(rpc));
   const [state, setState] = useState<StatePayload | null>(null);
   const [tab, setTab] = useState<TabKey>('overview');
-  const [busyKey, setBusyKey] = useState('');
+  const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [readinessOpen, setReadinessOpen] = useState(true);
+  const [modelTestStatus, setModelTestStatus] = useState<{ ok: boolean; message: string } | null>(null);
 
   const [watchForm, setWatchForm] = useState({
     mode: 'recommend' as WatchMode,
@@ -397,14 +438,20 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
   const [draftFilter, setDraftFilter] = useState({ kind: 'all', status: 'all' });
   const [draftPrompt, setDraftPrompt] = useState({ instruction: '', audience: '', replyTarget: '' });
   const [editingDraftText, setEditingDraftText] = useState<Record<string, string>>({});
+  const [draftFallbackReasons, setDraftFallbackReasons] = useState<Record<string, string>>({});
   const [noteQuery, setNoteQuery] = useState('');
-  const [selectedNote, setSelectedNote] = useState<{ title: string; filePath: string; markdown: string } | null>(null);
+  const [noteTag, setNoteTag] = useState('');
+  const [notesFiltered, setNotesFiltered] = useState<StructuredNoteRecord[] | null>(null);
+  const [notesFilterHint, setNotesFilterHint] = useState('');
+  const [selectedNote, setSelectedNote] = useState<{ id: string; title: string; filePath: string; url?: string; markdown: string } | null>(null);
   const [reportDate, setReportDate] = useState('');
   const [reportMd, setReportMd] = useState('');
+  const [reportConflict, setReportConflict] = useState<{ conflict: boolean; message: string }>({ conflict: false, message: '' });
   const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
 
   const hydratedRef = useRef(false);
   const aliveRef = useRef(true);
+  const prevAllReadyRef = useRef(false);
 
   async function refresh(syncForms = false) {
     try {
@@ -469,21 +516,32 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
     }
   }
 
+  const watchRunning = Boolean(state?.watch.running);
+
   useEffect(() => {
     aliveRef.current = true;
     void refresh(true);
-    const timer = setInterval(() => {
-      void refresh(false);
-    }, 4000);
     return () => {
       aliveRef.current = false;
-      clearInterval(timer);
     };
   }, [api]);
 
+  useEffect(() => {
+    const intervalMs = watchRunning ? 1500 : 4000;
+    const timer = setInterval(() => {
+      void refresh(false);
+    }, intervalMs);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [api, watchRunning]);
+
+  const isBusy = (key: string) => Boolean(busyKeys[key]);
+  const anyBusy = Object.keys(busyKeys).some((k) => busyKeys[k]);
+
   async function runAction(key: string, label: string, fn: () => Promise<any>, syncForms = false) {
-    if (busyKey) return;
-    setBusyKey(key);
+    if (busyKeys[key]) return;
+    setBusyKeys((prev) => ({ ...prev, [key]: true }));
     setNotice('');
     setError('');
     try {
@@ -494,8 +552,58 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
     } catch (err) {
       if (aliveRef.current) setError(`${label}失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      if (aliveRef.current) setBusyKey('');
+      if (aliveRef.current) {
+        setBusyKeys((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
     }
+  }
+
+  async function loadFilteredNotes(query: string, tag: string) {
+    const q = query.trim();
+    const t = tag.trim();
+    if (!q && !t) {
+      setNotesFiltered(null);
+      setNotesFilterHint('');
+      return;
+    }
+    try {
+      const res = await api.request<{ notes?: StructuredNoteRecord[]; items?: StructuredNoteRecord[] }>('/notes/list', {
+        ...(q ? { query: q } : {}),
+        ...(t ? { tag: t } : {}),
+      });
+      if (!aliveRef.current) return;
+      const list = Array.isArray(res?.notes) ? res.notes : Array.isArray(res?.items) ? res.items : null;
+      if (list) {
+        setNotesFiltered(list);
+        setNotesFilterHint('');
+        return;
+      }
+      throw new Error('接口返回格式不兼容');
+    } catch {
+      if (!aliveRef.current) return;
+      setNotesFiltered(null);
+      setNotesFilterHint('服务端筛选接口不可用，已自动切换为本地实时筛选。');
+    }
+  }
+
+  async function openNoteById(noteId: string) {
+    setTab('notes');
+    await runAction(`read:${noteId}`, '读取笔记', async () => {
+      const res = await api.request<{ record: StructuredNoteRecord; markdown: string }>(
+        `/notes/read?id=${encodeURIComponent(noteId)}`,
+      );
+      setSelectedNote({
+        id: res.record.id,
+        title: res.record.title,
+        filePath: res.record.filePath,
+        url: res.record.url,
+        markdown: res.markdown,
+      });
+    });
   }
 
   const switches = state?.settings.switches;
@@ -503,7 +611,22 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
   const activeWorkAuthor = state?.browser.video?.author || state?.browser.imagePost?.author || '';
   const activeWorkUrl = state?.browser.video?.url || state?.browser.imagePost?.url || '';
   const pendingReviewCount =
+    state?.readiness?.pendingReceipts ??
     (state?.autoComments.needsReview.length ?? 0) + (state?.friends.shareNeedsReview.length ?? 0);
+
+  const modelConfigured = Boolean(state?.readiness?.modelConfigured ?? state?.modelCatalog.configured);
+  const supportsImages = state?.readiness?.supportsImages ?? state?.modelCatalog.supportsImages ?? null;
+  const browserReady = Boolean(state?.readiness?.browserReady ?? state?.browser.browserOpen);
+  const profileInitialized = state?.readiness?.profileInitialized;
+  const blockedReason = state?.readiness?.blockedReason || state?.watch.blockedReason || '';
+  const allStepsReady = Boolean(state && modelConfigured && supportsImages !== false && browserReady && !blockedReason);
+
+  useEffect(() => {
+    if (allStepsReady && !prevAllReadyRef.current) {
+      setReadinessOpen(false);
+    }
+    prevAllReadyRef.current = allStepsReady;
+  }, [allStepsReady]);
 
   const mergedContacts = (() => {
     const map = new Map<string, { id: string; displayName: string; isGroup: boolean; identityKind: string; lastSnippet?: string; unreadCount?: number }>();
@@ -550,11 +673,29 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
     return true;
   });
 
-  const filteredNotes = (state?.notes ?? []).filter((n) => {
+  const filteredNotes = (notesFiltered ?? state?.notes ?? []).filter((n) => {
+    if (notesFiltered) return true;
     const q = noteQuery.trim().toLowerCase();
+    const t = noteTag.trim().toLowerCase().replace(/^#/, '');
+    if (t && !n.tags.some((item) => item.toLowerCase().includes(t))) return false;
     if (!q) return true;
     return [n.title, n.author, n.summary, ...n.tags].join(' ').toLowerCase().includes(q);
   });
+
+  const reportReferencedNotes = (() => {
+    if (!reportMd) return [] as Array<{ id: string; label: string }>;
+    const byId = new Map<string, string>();
+    for (const n of state?.notes ?? []) {
+      if (reportMd.includes(n.id) || (reportDate && n.date === reportDate && reportMd.includes(n.title))) {
+        byId.set(n.id, n.title);
+      }
+    }
+    const idMatches = reportMd.match(/note-[a-zA-Z0-9_-]+/g) ?? [];
+    for (const id of idMatches) {
+      if (!byId.has(id)) byId.set(id, id);
+    }
+    return [...byId.entries()].map(([id, label]) => ({ id, label }));
+  })();
 
   return (
     <div style={styles.container}>
@@ -606,34 +747,209 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
         <p style={styles.muted}>上次观看结束原因：{state.watch.lastRun.stopReason}</p>
       )}
 
+      {state && (
+        <section style={{ ...styles.card, borderColor: allStepsReady ? '#16a34a' : '#d97706', padding: 10 }}>
+          <div style={{ ...styles.row, justifyContent: 'space-between' }}>
+            <span style={{ fontSize: 13 }}>
+              <strong>{allStepsReady ? '✓ 就绪检查通过' : '▲ 启动前 3 步就绪检查'}</strong>
+              <span style={{ ...styles.muted, marginLeft: 8 }}>
+                {modelConfigured ? (supportsImages === false ? '纯文本模型（无识图）' : '模型已就绪') : '① 待选模型'} ·{' '}
+                {browserReady ? '窗口在线' : '② 待开窗口'} ·{' '}
+                {blockedReason ? '③ 需处理验证/登录' : switches?.autoWatch ? '观看已启用' : '③ 自主观看未开启'}
+              </span>
+            </span>
+            <ActionButton
+              label={readinessOpen ? '收起' : '展开检查'}
+              onClick={() => setReadinessOpen((v) => !v)}
+            />
+          </div>
+          {readinessOpen && (
+            <div style={styles.col}>
+              <div style={{ ...styles.row, justifyContent: 'space-between' }}>
+                <div>
+                  <strong>1. 多模态模型</strong>{' '}
+                  <span style={styles.muted}>
+                    {modelConfigured
+                      ? `当前：${state.modelCatalog.provider}/${state.modelCatalog.model}`
+                      : '尚未在「模型与风格」中选择模型'}
+                  </span>
+                  {modelConfigured && supportsImages === false && (
+                    <div style={{ color: '#d97706', fontSize: 12 }}>
+                      警告：当前模型不支持识图（supportsImages=false），观看时无法理解视频画面分镜，建议切换多模态模型。
+                    </div>
+                  )}
+                  {modelTestStatus && (
+                    <div style={{ color: modelTestStatus.ok ? '#16a34a' : '#dc2626', fontSize: 12 }}>
+                      连通测试：{modelTestStatus.message}
+                    </div>
+                  )}
+                </div>
+                <div style={styles.row}>
+                  <ActionButton
+                    label="测试连通"
+                    disabled={!modelConfigured || isBusy('testModel')}
+                    onClick={() =>
+                      void runAction('testModel', '测试模型连通', async () => {
+                        try {
+                          const res = await api.request<{ ok?: boolean; message?: string; error?: string; latencyMs?: number }>(
+                            '/models/test',
+                            {},
+                          );
+                          const ok = res?.ok !== false;
+                          const msg = res?.message || res?.error || (ok ? `响应正常${res?.latencyMs ? `（${res.latencyMs}ms）` : ''}` : '连通失败');
+                          setModelTestStatus({ ok, message: msg });
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          setModelTestStatus({ ok: false, message: msg });
+                          throw err;
+                        }
+                      })
+                    }
+                  />
+                  {!modelConfigured && <ActionButton label="去选择模型" onClick={() => setTab('model')} />}
+                </div>
+              </div>
+
+              <div style={{ ...styles.row, justifyContent: 'space-between' }}>
+                <div>
+                  <strong>2. 抖音专用窗口</strong>{' '}
+                  <span style={styles.muted}>
+                    {browserReady
+                      ? '窗口已在线'
+                      : profileInitialized === true
+                        ? '窗口待机（已检测到历史登录目录，点击恢复）'
+                        : profileInitialized === false
+                          ? '窗口待机（首次使用请打开后扫码登录）'
+                          : '窗口待机'}
+                  </span>
+                </div>
+                <ActionButton
+                  label={browserReady ? '恢复窗口' : '打开抖音窗口'}
+                  disabled={!switches?.browserControl || isBusy('openBrowser')}
+                  onClick={() => void runAction('openBrowser', '打开抖音窗口', () => api.request('/browser/open', {}))}
+                />
+              </div>
+
+              <div style={{ ...styles.row, justifyContent: 'space-between' }}>
+                <div>
+                  <strong>3. 开始观看 / 解除阻塞</strong>{' '}
+                  <span style={styles.muted}>
+                    {blockedReason
+                      ? `已暂停：${blockedReason}`
+                      : switches?.autoWatch
+                        ? state.watch.running
+                          ? '自主观看运行中'
+                          : '已就绪，可随时启动'
+                        : '需先在「总览与开关」启用自主观看'}
+                  </span>
+                </div>
+                <div style={styles.row}>
+                  {blockedReason ? (
+                    <ActionButton
+                      label="解除阻塞并重检"
+                      disabled={isBusy('clearBlock')}
+                      onClick={() => void runAction('clearBlock', '解除暂停', () => api.request('/watch/clear-block', {}))}
+                    />
+                  ) : switches?.autoWatch ? (
+                    <ActionButton
+                      label={state.watch.running ? '观看进行中…' : '开始自主观看'}
+                      disabled={isBusy('watchStart') || state.watch.running}
+                      onClick={() =>
+                        void runAction('watchStart', '执行自主刷抖音', () => api.request('/watch/start', { ignoreWindow: true }))
+                      }
+                    />
+                  ) : (
+                    <ActionButton label="去开启开关" onClick={() => setTab('overview')} />
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       <div style={styles.row}>
-        <ActionButton label="刷新状态" onClick={() => void refresh(false)} disabled={Boolean(busyKey)} />
+        <ActionButton label="刷新状态" onClick={() => void refresh(false)} disabled={isBusy('refresh')} />
         <ActionButton
           label="打开抖音窗口"
           primary
-          disabled={!state || Boolean(busyKey) || !switches?.browserControl}
+          disabled={!state || isBusy('openBrowser') || !switches?.browserControl}
           onClick={() => void runAction('openBrowser', '打开抖音窗口', () => api.request('/browser/open', {}))}
         />
         <ActionButton
           label={state?.watch.running ? '观看进行中…' : '开始自主观看'}
-          disabled={!state || Boolean(busyKey) || state.watch.running || !switches?.autoWatch}
+          disabled={!state || isBusy('watchStart') || state.watch.running || !switches?.autoWatch}
           onClick={() =>
             void runAction('watchStart', '执行自主刷抖音', () => api.request('/watch/start', { ignoreWindow: true }))
           }
         />
         {state?.watch.running && (
           <ActionButton
-            label="停止观看"
+            label={isBusy('watchStop') ? '正在停止…' : '停止观看'}
+            disabled={isBusy('watchStop')}
             onClick={() => void runAction('watchStop', '停止观看', () => api.request('/watch/stop', {}))}
           />
         )}
         {state?.watch.blockedReason && (
           <ActionButton
             label="已完成登录/验证，解除暂停"
+            disabled={isBusy('clearBlock')}
             onClick={() => void runAction('clearBlock', '解除暂停', () => api.request('/watch/clear-block', {}))}
           />
         )}
       </div>
+
+      {(state?.watch.running || state?.watch.currentPhase || (state?.watch.recentEvents?.length ?? 0) > 0) && (
+        <section style={{ ...styles.card, padding: 12, borderColor: state?.watch.running ? '#2563eb' : undefined }}>
+          <div style={{ ...styles.row, justifyContent: 'space-between' }}>
+            <strong style={{ fontSize: 13 }}>
+              {state?.watch.running ? '◉ 实时观看进度' : '○ 最近观看轨迹'}
+              {state?.watch.currentPhase ? ` · ${state.watch.currentPhase}` : ''}
+            </strong>
+            {state?.watch.running && state.watch.currentRun && (
+              <span style={styles.muted}>
+                已看 {state.watch.currentRun.watchedCount} · 跳过 {state.watch.currentRun.skippedCount} · 笔记 {state.watch.currentRun.archivedCount}
+              </span>
+            )}
+          </div>
+          {state?.watch.currentWork?.title && (
+            <div style={styles.row}>
+              <span style={{ fontSize: 13 }}>
+                当前作品：<strong>{state.watch.currentWork.title}</strong>
+                {state.watch.currentWork.author ? `（${state.watch.currentWork.author}）` : ''}
+              </span>
+              {safeExternalUrl(state.watch.currentWork.url) && (
+                <a
+                  href={safeExternalUrl(state.watch.currentWork.url)!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ fontSize: 12.5 }}
+                >
+                  打开原视频
+                </a>
+              )}
+            </div>
+          )}
+          {(state?.watch.recentEvents?.length ?? 0) > 0 && (
+            <div style={{ maxHeight: 150, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {state!.watch.recentEvents!.slice(-8).reverse().map((ev) => (
+                <div key={ev.id} style={{ fontSize: 12, color: ev.kind === 'error' ? '#dc2626' : 'var(--dsw-alias-label-secondary, #4b5563)' }}>
+                  <span style={styles.muted}>[{ev.timestamp.slice(11, 19) || ev.timestamp}]</span> [{ev.kind}] {ev.message}
+                  {ev.noteId && (
+                    <button
+                      type="button"
+                      onClick={() => void openNoteById(ev.noteId!)}
+                      style={{ marginLeft: 6, fontSize: 12, cursor: 'pointer', border: 'none', background: 'transparent', textDecoration: 'underline', color: '#2563eb' }}
+                    >
+                      查看笔记
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       <div role="tablist" aria-label="抖音助手设置栏目" style={styles.row}>
         {TABS.map((t) => (
@@ -650,7 +966,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 <input
                   type="checkbox"
                   checked={switches[item.key]}
-                  disabled={Boolean(busyKey)}
+                  disabled={isBusy(`sw:${item.key}`)}
                   onChange={(e) =>
                     void runAction(`sw:${item.key}`, '更新功能开关', () =>
                       api.request('/settings/update', { switches: { [item.key]: e.target.checked } }),
@@ -668,7 +984,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
           <section style={styles.card}>
             <h3 style={{ margin: 0 }}>外发与许可互动开关（默认全部关闭）</h3>
             {SWITCH_ITEMS.filter((i) => i.group === 'interaction').map((item) => {
-              const disabled = Boolean(busyKey) || (item.key === 'autoShare' && !switches.friendInteractions);
+              const disabled = isBusy(`sw:${item.key}`) || (item.key === 'autoShare' && !switches.friendInteractions);
               return (
                 <label
                   key={item.key}
@@ -696,7 +1012,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
           <section style={styles.card}>
             <h3 style={{ margin: 0 }}>草稿工坊与人工确认开关</h3>
             {SWITCH_ITEMS.filter((i) => i.group === 'draft').map((item) => {
-              const disabled = Boolean(busyKey) || (item.key !== 'draftStudio' && !switches.draftStudio);
+              const disabled = isBusy(`sw:${item.key}`) || (item.key !== 'draftStudio' && !switches.draftStudio);
               return (
                 <label key={item.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 10, opacity: disabled ? 0.6 : 1 }}>
                   <input
@@ -808,6 +1124,17 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 自动生成草稿候选
               </label>
             </div>
+            <label style={{ ...styles.col, width: 220 }}>
+              <span>单条视频最多读取评论数（1–40）</span>
+              <input
+                type="number"
+                min={1}
+                max={40}
+                style={styles.input}
+                value={watchForm.maxCommentsPerVideo}
+                onChange={(e) => setWatchForm((p) => ({ ...p, maxCommentsPerVideo: e.target.value }))}
+              />
+            </label>
           </section>
 
           <section style={styles.card}>
@@ -911,7 +1238,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="保存观看与时段设置"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction(
                     'saveWatch',
@@ -962,7 +1289,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="保存人格卡"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction('savePersona', '保存人格卡', () =>
                     api.request('/persona/save', { roleCardMarkdown: roleCardDraft }),
@@ -997,7 +1324,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="记住这条"
                 primary
-                disabled={Boolean(busyKey) || !memoryForm.content.trim()}
+                disabled={anyBusy || !memoryForm.content.trim()}
                 onClick={() =>
                   void runAction('mem:add', '写入本地记忆', async () => {
                     await api.request('/memory/remember', {
@@ -1017,7 +1344,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     <span style={{ flex: 1 }}>{m.content}</span>
                     <ActionButton
                       label="删除"
-                      disabled={Boolean(busyKey)}
+                      disabled={anyBusy}
                       onClick={() =>
                         void runAction(`mem:del:${m.id}`, '删除本地记忆', () => api.request('/memory/delete', { id: m.id }))
                       }
@@ -1063,7 +1390,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 <input
                   type="checkbox"
                   checked={switches.friendInteractions}
-                  disabled={Boolean(busyKey)}
+                  disabled={anyBusy}
                   onChange={(e) =>
                     void runAction('sw:friendInteractions', '切换好友互动总开关', () =>
                       api.request('/settings/update', { switches: { friendInteractions: e.target.checked } }),
@@ -1076,7 +1403,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 <input
                   type="checkbox"
                   checked={switches.autoShare}
-                  disabled={Boolean(busyKey) || !switches.friendInteractions}
+                  disabled={anyBusy || !switches.friendInteractions}
                   onChange={(e) =>
                     void runAction('sw:autoShare', '切换自主分享开关', () =>
                       api.request('/settings/update', { switches: { autoShare: e.target.checked } }),
@@ -1098,19 +1425,19 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="读取当前抖音消息会话列表"
                 primary
-                disabled={Boolean(busyKey) || !switches.browserControl}
+                disabled={anyBusy || !switches.browserControl}
                 onClick={() => void runAction('friends:contacts', '读取当前消息会话', () => api.request('/friends/contacts', {}))}
               />
               {state.friends.running ? (
                 <ActionButton
                   label="停止好友回复服务"
-                  disabled={Boolean(busyKey)}
+                  disabled={anyBusy}
                   onClick={() => void runAction('friends:stop', '停止好友回复服务', () => api.request('/friends/stop', {}))}
                 />
               ) : (
                 <ActionButton
                   label="启动好友回复服务"
-                  disabled={Boolean(busyKey) || !switches.friendInteractions || state.friends.allowlist.length === 0}
+                  disabled={anyBusy || !switches.friendInteractions || state.friends.allowlist.length === 0}
                   onClick={() => void runAction('friends:start', '启动好友回复服务', () => api.request('/friends/start', {}))}
                 />
               )}
@@ -1139,7 +1466,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                             <input
                               type="checkbox"
                               checked={checked}
-                              disabled={Boolean(busyKey)}
+                              disabled={anyBusy}
                               onChange={(e) => toggleAllowlistContact(c, e.target.checked)}
                             />
                             <span>
@@ -1182,7 +1509,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="保存群聊触发与轮询设置"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction(
                     'friends:savePolicy',
@@ -1224,7 +1551,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 />
                 <ActionButton
                   label="立即转发视频卡片"
-                  disabled={Boolean(busyKey) || !switches.browserControl}
+                  disabled={anyBusy || !switches.browserControl}
                   onClick={() => {
                     const targetId = friendForm.forwardRecipientId || state.friends.allowlist[0]?.id || '';
                     if (!targetId) return;
@@ -1252,7 +1579,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     </span>
                     <ActionButton
                       label="已核对，解除暂停"
-                      disabled={Boolean(busyKey)}
+                      disabled={anyBusy}
                       onClick={() =>
                         void runAction(`unpause:${recipientId}`, '解除会话暂停', () =>
                           api.request('/friends/unpause', { recipientId }),
@@ -1278,7 +1605,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     <ActionButton
                       label="已核对：确实已发送"
                       primary
-                      disabled={Boolean(busyKey)}
+                      disabled={anyBusy}
                       onClick={() =>
                         void runAction(`shr:ok:${r.operationId}`, '确认分享收据', () =>
                           api.request('/friends/share-resolve', { operationId: r.operationId, outcome: 'confirmed' }),
@@ -1287,7 +1614,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     />
                     <ActionButton
                       label="已核对：未发送"
-                      disabled={Boolean(busyKey)}
+                      disabled={anyBusy}
                       onClick={() =>
                         void runAction(`shr:no:${r.operationId}`, '标记分享未发送', () =>
                           api.request('/friends/share-resolve', { operationId: r.operationId, outcome: 'not-sent' }),
@@ -1333,7 +1660,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <input
                 type="checkbox"
                 checked={switches.autoPublicComment}
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onChange={(e) =>
                   void runAction('sw:autoPublicComment', '切换自主公开评论开关', () =>
                     api.request('/settings/update', { switches: { autoPublicComment: e.target.checked } }),
@@ -1376,7 +1703,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="保存公开评论限额"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction(
                     'saveCommentPolicy',
@@ -1408,7 +1735,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     <ActionButton
                       label="已核对：已发出"
                       primary
-                      disabled={Boolean(busyKey)}
+                      disabled={anyBusy}
                       onClick={() =>
                         void runAction(`cmt:ok:${r.operationId}`, '核对评论已发出', () =>
                           api.request('/comments/resolve', { operationId: r.operationId, outcome: 'confirmed' }),
@@ -1417,7 +1744,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     />
                     <ActionButton
                       label="已核对：未发出"
-                      disabled={Boolean(busyKey)}
+                      disabled={anyBusy}
                       onClick={() =>
                         void runAction(`cmt:no:${r.operationId}`, '核对评论未发出', () =>
                           api.request('/comments/resolve', { operationId: r.operationId, outcome: 'not-sent' }),
@@ -1488,16 +1815,23 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 <ActionButton
                   key={kind}
                   label={label}
-                  disabled={!activeWorkTitle || !switches?.draftStudio || !enabled || Boolean(busyKey)}
+                  disabled={!activeWorkTitle || !switches?.draftStudio || !enabled || anyBusy}
                   onClick={() =>
-                    void runAction(`gen:${kind}`, label, () =>
-                      api.request('/drafts/generate', {
-                        kind,
-                        instruction: draftPrompt.instruction,
-                        shareAudience: draftPrompt.audience,
-                        targetCommentText: draftPrompt.replyTarget,
-                      }),
-                    )
+                    void runAction(`gen:${kind}`, label, async () => {
+                      const res = await api.request<{ draft?: DraftItem; id?: string; fallbackReason?: string }>(
+                        '/drafts/generate',
+                        {
+                          kind,
+                          instruction: draftPrompt.instruction,
+                          shareAudience: draftPrompt.audience,
+                          targetCommentText: draftPrompt.replyTarget,
+                        },
+                      );
+                      const draftId = res?.draft?.id || res?.id;
+                      if (draftId && res?.fallbackReason) {
+                        setDraftFallbackReasons((prev) => ({ ...prev, [draftId]: res.fallbackReason! }));
+                      }
+                    })
                   }
                 />
               ))}
@@ -1534,6 +1868,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
             ) : (
               filteredDrafts.map((draft) => {
                 const textVal = editingDraftText[draft.id] ?? draft.selectedText;
+                const fallbackReason = (draft as DraftItem & { fallbackReason?: string }).fallbackReason || draftFallbackReasons[draft.id];
                 return (
                   <div key={draft.id} style={styles.card}>
                     <div style={styles.row}>
@@ -1542,6 +1877,11 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                       <strong>{draft.videoTitle}</strong>
                       <span style={styles.muted}>（{draft.videoAuthor}）</span>
                     </div>
+                    {fallbackReason && (
+                      <div style={{ fontSize: 12.5, color: '#d97706' }}>
+                        ▲ 模型生成回退为模板草稿：{fallbackReason}
+                      </div>
+                    )}
                     {draft.candidates.length > 1 && (
                       <div style={styles.row}>
                         <span style={styles.muted}>候选版本：</span>
@@ -1563,16 +1903,21 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                     <div style={styles.row}>
                       <ActionButton
                         label="复制"
+                        disabled={isBusy(`cp:${draft.id}`)}
                         onClick={() => {
-                          void navigator.clipboard?.writeText(textVal);
-                          void runAction(`cp:${draft.id}`, '标记已复制', () =>
-                            api.request('/drafts/update', { id: draft.id, selectedText: textVal, status: 'copied' as DraftStatus }),
-                          );
+                          void runAction(`cp:${draft.id}`, '复制草稿', async () => {
+                            await copyTextToClipboard(textVal);
+                            await api.request('/drafts/update', {
+                              id: draft.id,
+                              selectedText: textVal,
+                              status: 'copied' as DraftStatus,
+                            });
+                          });
                         }}
                       />
                       <ActionButton
                         label="保存修改"
-                        disabled={Boolean(busyKey)}
+                        disabled={anyBusy}
                         onClick={() =>
                           void runAction(`upd:${draft.id}`, '保存修改', () =>
                             api.request('/drafts/update', { id: draft.id, selectedText: textVal }),
@@ -1583,7 +1928,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                         <ActionButton
                           label="辅助填入评论框（不发送）"
                           primary
-                          disabled={Boolean(busyKey)}
+                          disabled={anyBusy}
                           onClick={() =>
                             void runAction(`fill:${draft.id}`, '辅助填入评论框', () =>
                               api.request('/drafts/assist-fill', { id: draft.id, text: textVal }),
@@ -1593,7 +1938,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                       )}
                       <ActionButton
                         label="忽略"
-                        disabled={Boolean(busyKey)}
+                        disabled={anyBusy}
                         onClick={() =>
                           void runAction(`dis:${draft.id}`, '忽略草稿', () =>
                             api.request('/drafts/update', { id: draft.id, status: 'dismissed' as DraftStatus }),
@@ -1602,7 +1947,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                       />
                       <ActionButton
                         label="删除"
-                        disabled={Boolean(busyKey)}
+                        disabled={anyBusy}
                         onClick={() =>
                           void runAction(`del:${draft.id}`, '删除草稿', () => api.request('/drafts/delete', { id: draft.id }))
                         }
@@ -1620,46 +1965,118 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
         <div style={styles.col}>
           <section style={styles.card}>
             <h3 style={{ margin: 0 }}>结构化视频笔记（{filteredNotes.length} 篇）</h3>
-            <input
-              style={styles.input}
-              placeholder="按标题、作者、摘要或标签搜索…"
-              value={noteQuery}
-              onChange={(e) => setNoteQuery(e.target.value)}
-            />
+            <div style={styles.row}>
+              <input
+                style={{ ...styles.input, flex: '2 1 240px' }}
+                placeholder="按标题、作者、摘要或标签搜索…"
+                value={noteQuery}
+                onChange={(e) => setNoteQuery(e.target.value)}
+              />
+              <input
+                style={{ ...styles.input, flex: '1 1 140px' }}
+                placeholder="标签筛选（可选）"
+                value={noteTag}
+                onChange={(e) => setNoteTag(e.target.value)}
+              />
+              <ActionButton
+                label="筛选"
+                disabled={isBusy('notesFilter')}
+                onClick={() => void loadFilteredNotes(noteQuery, noteTag)}
+              />
+              {(noteQuery || noteTag || notesFiltered) && (
+                <ActionButton
+                  label="清空"
+                  onClick={() => {
+                    setNoteQuery('');
+                    setNoteTag('');
+                    setNotesFiltered(null);
+                    setNotesFilterHint('');
+                  }}
+                />
+              )}
+            </div>
+            {notesFilterHint && <p style={styles.muted}>{notesFilterHint}</p>}
             {filteredNotes.length === 0 ? (
               <p style={styles.muted}>暂无沉淀记录。</p>
             ) : (
-              filteredNotes.map((n) => (
-                <div key={n.id} style={styles.card}>
-                  <div style={styles.row}>
-                    <strong>{n.title}</strong>
-                    <span style={styles.muted}>
-                      {n.author} · {n.date}
-                    </span>
+              filteredNotes.map((n) => {
+                const noteUrl = safeExternalUrl(n.url);
+                return (
+                  <div key={n.id} style={styles.card}>
+                    <div style={styles.row}>
+                      <strong>{n.title}</strong>
+                      <span style={styles.muted}>
+                        {n.author} · {n.date} · {n.id}
+                      </span>
+                    </div>
+                    <p style={styles.muted}>{n.summary}</p>
+                    <div style={styles.row}>
+                      <ActionButton
+                        label="查看 Markdown 原文"
+                        disabled={isBusy(`read:${n.id}`)}
+                        onClick={() =>
+                          void runAction(`read:${n.id}`, '读取笔记', async () => {
+                            const res = await api.request<{ record: StructuredNoteRecord; markdown: string }>(
+                              `/notes/read?id=${encodeURIComponent(n.id)}`,
+                            );
+                            setSelectedNote({
+                              id: res.record.id,
+                              title: res.record.title,
+                              filePath: res.record.filePath,
+                              url: res.record.url,
+                              markdown: res.markdown,
+                            });
+                          })
+                        }
+                      />
+                      {noteUrl && (
+                        <a href={noteUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12.5 }}>
+                          打开抖音原视频
+                        </a>
+                      )}
+                      <ActionButton
+                        label="删除"
+                        disabled={isBusy(`delNote:${n.id}`)}
+                        onClick={() => {
+                          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+                            if (!window.confirm(`确定删除笔记《${n.title}》吗？`)) return;
+                          }
+                          void runAction(`delNote:${n.id}`, '删除笔记', async () => {
+                            await api.request('/notes/delete', { id: n.id });
+                            setSelectedNote((prev) => (prev?.id === n.id ? null : prev));
+                            setNotesFiltered((prev) => (prev ? prev.filter((item) => item.id !== n.id) : null));
+                          });
+                        }}
+                      />
+                    </div>
                   </div>
-                  <p style={styles.muted}>{n.summary}</p>
-                  <ActionButton
-                    label="查看 Markdown 原文"
-                    onClick={() =>
-                      void runAction(`read:${n.id}`, '读取笔记', async () => {
-                        const res = await api.request<{ record: StructuredNoteRecord; markdown: string }>(
-                          `/notes/read?id=${encodeURIComponent(n.id)}`,
-                        );
-                        setSelectedNote({ title: res.record.title, filePath: res.record.filePath, markdown: res.markdown });
-                      })
-                    }
-                  />
-                </div>
-              ))
+                );
+              })
             )}
           </section>
           {selectedNote && (
             <section style={styles.card}>
               <div style={styles.row}>
                 <h3 style={{ margin: 0, flex: 1 }}>{selectedNote.title}</h3>
+                {safeExternalUrl(selectedNote.url) && (
+                  <a href={safeExternalUrl(selectedNote.url)!} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12.5 }}>
+                    打开抖音原视频
+                  </a>
+                )}
+                <ActionButton
+                  label="复制 Markdown"
+                  disabled={isBusy('copyNote')}
+                  onClick={() =>
+                    void runAction('copyNote', '复制笔记 Markdown', async () => {
+                      await copyTextToClipboard(selectedNote.markdown);
+                    })
+                  }
+                />
                 <ActionButton label="关闭预览" onClick={() => setSelectedNote(null)} />
               </div>
-              <p style={styles.muted}>{selectedNote.filePath}</p>
+              <p style={styles.muted}>
+                ID：{selectedNote.id} · {selectedNote.filePath}
+              </p>
               <pre style={styles.pre}>{selectedNote.markdown}</pre>
             </section>
           )}
@@ -1679,30 +2096,75 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
             <ActionButton
               label="生成 / 刷新日报"
               primary
-              disabled={!switches?.dailyReport || Boolean(busyKey)}
+              disabled={!switches?.dailyReport || isBusy('genRep')}
               onClick={() =>
                 void runAction('genRep', '生成观看日报', async () => {
-                  const res = await api.request<{ markdown: string }>('/reports/generate', { date: reportDate });
+                  const res = await api.request<{ markdown: string; conflict?: boolean; message?: string }>('/reports/generate', {
+                    date: reportDate,
+                  });
                   setReportMd(res.markdown || '');
+                  setReportConflict({
+                    conflict: Boolean(res.conflict),
+                    message: res.message || '检测到该日期日报存在手工修改，为避免覆盖已保留原文件。',
+                  });
                 })
               }
             />
             <ActionButton
               label="读取日报"
-              disabled={Boolean(busyKey)}
+              disabled={isBusy('readRep')}
               onClick={() =>
                 void runAction('readRep', '读取观看日报', async () => {
                   const res = await api.request<{ exists: boolean; markdown: string }>(
                     `/reports/read?date=${encodeURIComponent(reportDate)}`,
                   );
+                  setReportConflict({ conflict: false, message: '' });
                   setReportMd(res.exists ? res.markdown : '所选日期暂无日报记录。');
                 })
               }
             />
           </div>
+          {reportConflict.conflict && (
+            <div style={{ ...styles.card, borderColor: '#d97706' }}>
+              <div style={{ fontSize: 13, color: '#d97706' }}>
+                ▲ {reportConflict.message}
+              </div>
+              <div style={styles.row}>
+                <ActionButton
+                  label="强制重建日报"
+                  disabled={isBusy('forceRep')}
+                  onClick={() => {
+                    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+                      if (!window.confirm(`确定强制覆盖重建 ${reportDate} 的日报吗？`)) return;
+                    }
+                    void runAction('forceRep', '强制重建日报', async () => {
+                      const res = await api.request<{ markdown: string; conflict?: boolean; message?: string }>(
+                        '/reports/generate',
+                        { date: reportDate, force: true },
+                      );
+                      setReportMd(res.markdown || '');
+                      setReportConflict({ conflict: false, message: '' });
+                    });
+                  }}
+                />
+              </div>
+            </div>
+          )}
           {state?.reports.availableDates.length ? (
             <p style={styles.muted}>已有日报：{state.reports.availableDates.slice(0, 10).join('、')}</p>
           ) : null}
+          {reportReferencedNotes.length > 0 && (
+            <div style={styles.row}>
+              <span style={styles.muted}>关联笔记：</span>
+              {reportReferencedNotes.map((ref) => (
+                <ActionButton
+                  key={ref.id}
+                  label={ref.label}
+                  onClick={() => void openNoteById(ref.id)}
+                />
+              ))}
+            </div>
+          )}
           {reportMd && <pre style={styles.pre}>{reportMd}</pre>}
         </section>
       )}
@@ -1718,7 +2180,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <input
                 type="checkbox"
                 checked={switches.audioTranscribe}
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onChange={(e) =>
                   void runAction('sw:audioTranscribe', '切换视频音轨转写开关', () =>
                     api.request('/settings/update', { switches: { audioTranscribe: e.target.checked } }),
@@ -1786,7 +2248,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="保存音频转写配置"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction(
                     'media:save',
@@ -1811,7 +2273,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
           <section style={styles.card}>
             <h3 style={{ margin: 0 }}>云端音频 API Key（只写不回显）</h3>
             <p style={styles.muted}>
-              密钥保存在本机 0600 权限的 media-keys.env 中，保存后接口与页面永不回显明文；也支持通过环境变量（DOUYIN_ASR_API_KEY / XIAOMI_API_KEY / MINIMAX_API_KEY）注入。
+              密钥以只写方式保存在本机 media-keys.env 中（POSIX 系统设 0600 权限，Windows NTFS 依赖本机用户目录 ACL），保存后接口与页面永不回显明文；也支持通过环境变量（DOUYIN_ASR_API_KEY / XIAOMI_API_KEY / MINIMAX_API_KEY）注入。
             </p>
             <div style={styles.row}>
               {(['openai-compatible', 'mimo', 'minimax'] as const).map((b) => {
@@ -1849,7 +2311,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="安全保存密钥"
                 primary
-                disabled={Boolean(busyKey) || !mediaForm.credKey.trim()}
+                disabled={anyBusy || !mediaForm.credKey.trim()}
                 onClick={() =>
                   void runAction('media:cred', '安全保存音频 API Key', async () => {
                     await api.request('/media/credentials', {
@@ -1871,8 +2333,25 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
             <div style={styles.row}>
               <h3 style={{ margin: 0, flex: 1 }}>DSH 主模型路由</h3>
               <ActionButton
+                label="测试连通"
+                disabled={!modelConfigured || isBusy('testModel')}
+                onClick={() =>
+                  void runAction('testModel', '测试模型连通', async () => {
+                    const res = await api.request<{ ok?: boolean; message?: string; error?: string; latencyMs?: number }>(
+                      '/models/test',
+                      {},
+                    );
+                    const ok = res?.ok !== false;
+                    setModelTestStatus({
+                      ok,
+                      message: res?.message || res?.error || (ok ? `响应正常${res?.latencyMs ? `（${res.latencyMs}ms）` : ''}` : '连通失败'),
+                    });
+                  })
+                }
+              />
+              <ActionButton
                 label="刷新模型目录"
-                disabled={Boolean(busyKey)}
+                disabled={isBusy('refreshModels')}
                 onClick={() => void runAction('refreshModels', '刷新模型目录', () => api.request('/models/refresh', {}))}
               />
             </div>
@@ -1948,6 +2427,28 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                 onChange={(e) => setStyleForm((p) => ({ ...p, avoidPhrasesText: e.target.value }))}
               />
             </label>
+            <div style={styles.row}>
+              <label style={{ ...styles.col, flex: '0 0 220px' }}>
+                <span>每次生成候选条数（1–3）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={3}
+                  style={styles.input}
+                  value={styleForm.candidatesPerRequest}
+                  onChange={(e) => setStyleForm((p) => ({ ...p, candidatesPerRequest: e.target.value }))}
+                />
+              </label>
+              <label style={{ ...styles.col, flex: '1 1 260px' }}>
+                <span>默认分享对象 / 场景</span>
+                <input
+                  style={styles.input}
+                  placeholder="例如：好友私信 / 摄影交流群"
+                  value={styleForm.defaultShareAudience}
+                  onChange={(e) => setStyleForm((p) => ({ ...p, defaultShareAudience: e.target.value }))}
+                />
+              </label>
+            </div>
             <label style={styles.col}>
               <span>自定义 Edge/Chrome 路径（留空自动探测）</span>
               <input
@@ -1961,7 +2462,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="保存模型与风格配置"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction(
                     'saveStyle',
@@ -1995,7 +2496,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
               <ActionButton
                 label="运行自检"
                 primary
-                disabled={Boolean(busyKey)}
+                disabled={anyBusy}
                 onClick={() =>
                   void runAction('diag', '运行一键自检', async () => {
                     const res = await api.request<{ report: DiagnosticsReport }>('/diagnostics', {});
@@ -2015,7 +2516,7 @@ export function DouyinSettingsPage(props: { rpc?: TransportRpc }) {
                       <ActionButton
                         key={act.id}
                         label={`一键修复：${act.label}`}
-                        disabled={Boolean(busyKey)}
+                        disabled={anyBusy}
                         onClick={() =>
                           void runAction(`repair:${act.id}`, act.label, async () => {
                             const res = await api.request<{ after: DiagnosticsReport; message: string }>(

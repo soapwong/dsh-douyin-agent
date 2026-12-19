@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { chromium, type BrowserContext, type CDPSession, type Page, type Response } from 'playwright-core';
 import type {
   CapturedFrame,
@@ -148,9 +149,17 @@ export interface DouyinBrowserAdapter {
     silent: boolean,
     options?: { minimizeWindow?: boolean; signal?: AbortSignal },
   ): Promise<{ applied: boolean; silent: boolean; minimized: boolean; windowState: string; message: string }>;
-  getLastState(): DouyinPageState | null;
-  getLastComments(): DouyinComment[];
+  getLastState(): (DouyinPageState & { profileInitialized?: boolean }) | null;
+  getLastComments(expectedVideoId?: string | null): DouyinComment[];
+  isProfileInitialized?(): boolean;
   close(): Promise<void>;
+}
+
+export function computeChatMessageId(
+  contactName: string,
+  msg: { direction: string; senderName: string; text: string },
+): string {
+  return `msg:${createHash('sha256').update(`${contactName}\0${msg.direction}\0${msg.senderName}\0${msg.text}`).digest('hex').slice(0, 24)}`;
 }
 
 function workSignature(state: DouyinPageState): string | null {
@@ -178,6 +187,7 @@ export class DouyinSession implements DouyinBrowserAdapter {
   private capturedAwemes = new Map<string, CapturedAwemeMeta>();
   private lastState: DouyinPageState | null = null;
   private lastComments: DouyinComment[] = [];
+  private lastCommentsVideoId: string | null = null;
 
   constructor(paths: RuntimePaths, settingsStore: SettingsStore) {
     this.paths = paths;
@@ -188,11 +198,29 @@ export class DouyinSession implements DouyinBrowserAdapter {
     return Boolean(this.context && this.page && !this.page.isClosed());
   }
 
-  getLastState(): DouyinPageState | null {
-    return this.lastState ? structuredClone(this.lastState) : null;
+  isProfileInitialized(): boolean {
+    try {
+      if (!fs.existsSync(this.paths.browserProfileDir)) return false;
+      const entries = fs.readdirSync(this.paths.browserProfileDir);
+      return entries.length > 0;
+    } catch {
+      return false;
+    }
   }
 
-  getLastComments(): DouyinComment[] {
+  getLastState(): (DouyinPageState & { profileInitialized: boolean }) | null {
+    if (!this.lastState) return null;
+    return {
+      ...structuredClone(this.lastState),
+      profileInitialized: this.isProfileInitialized(),
+    };
+  }
+
+  getLastComments(expectedVideoId?: string | null): DouyinComment[] {
+    const currentId = expectedVideoId ?? this.lastState?.video?.id ?? this.lastState?.imagePost?.id ?? null;
+    if (!currentId || !this.lastCommentsVideoId || this.lastCommentsVideoId !== currentId) {
+      return [];
+    }
     return structuredClone(this.lastComments);
   }
 
@@ -405,21 +433,44 @@ export class DouyinSession implements DouyinBrowserAdapter {
       };
 
       const privateSelector = '[data-e2e="im-dialog"],[data-e2e="conversation-item"]';
+      const excludedGateSelector = `${privateSelector},[data-e2e="video-desc"],[data-e2e="comment-list"]`;
       const privateChatVisible = [...document.querySelectorAll('[data-e2e="im-dialog"]')].some(visible);
 
-      const visibleLeafText = [...document.querySelectorAll('body *')]
-        .filter((e) => e.childElementCount === 0 && visible(e) && !e.closest(privateSelector))
-        .map((e) => clean((e as HTMLElement).innerText || e.textContent))
-        .filter(Boolean)
-        .join('\n')
-        .slice(-7000);
+      const collectOverlayText = (containerSelector: string): string => {
+        const chunks: string[] = [];
+        const containers = [...document.querySelectorAll(containerSelector)].filter(
+          (c) => visible(c) && !c.closest(excludedGateSelector),
+        );
+        for (const container of containers) {
+          for (const el of container.querySelectorAll('*')) {
+            if (el.childElementCount !== 0 || !visible(el) || el.closest(excludedGateSelector)) continue;
+            const t = clean((el as HTMLElement).innerText || el.textContent);
+            if (t) chunks.push(t);
+          }
+          if (container.childElementCount === 0) {
+            const t = clean((container as HTMLElement).innerText || container.textContent);
+            if (t) chunks.push(t);
+          }
+        }
+        return chunks.join('\n').slice(-7000);
+      };
 
-      const loginModalVisible = [...document.querySelectorAll('#login-pannel, [id*="login-panel"], [class*="login-modal"], [data-e2e="login-modal"]')].some(visible);
-      const loginRequired = loginModalVisible || /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(visibleLeafText);
+      const loginOverlaySelector =
+        '#login-pannel, [id*="login-panel"], [class*="login-modal"], [data-e2e="login-modal"], [role="dialog"], [class*="modal"], [class*="dialog"], [class*="overlay"]';
+      const captchaOverlaySelector =
+        '#captcha_container,[id^="captcha_container"],[data-e2e="captcha-container"],[class*="captcha"],[id*="captcha"],[role="dialog"],[class*="modal"],[class*="overlay"]';
+
+      const loginOverlayText = collectOverlayText(loginOverlaySelector);
+      const captchaOverlayText = collectOverlayText(captchaOverlaySelector);
+
+      const loginModalVisible = [
+        ...document.querySelectorAll('#login-pannel, [id*="login-panel"], [class*="login-modal"], [data-e2e="login-modal"]'),
+      ].some(visible);
+      const loginRequired = loginModalVisible || /扫码登录|验证码登录|登录后即可|手机扫码登录/.test(loginOverlayText);
       const verificationRequired =
         [...document.querySelectorAll('#captcha_container,[id^="captcha_container"],[data-e2e="captcha-container"]')].some(
           visible,
-        ) || /请完成下方验证|请完成验证|安全验证|拖动滑块/.test(visibleLeafText);
+        ) || /请完成下方验证|请完成验证|安全验证|拖动滑块/.test(captchaOverlayText);
 
       const videos = [...document.querySelectorAll('video')]
         .filter((v) => videoVisible(v) && !v.closest(privateSelector))
@@ -726,6 +777,11 @@ export class DouyinSession implements DouyinBrowserAdapter {
     if (state.searchResults.length > 0) {
       this.cachedSearchResults = state.searchResults;
     }
+    const activeWorkId = state.video?.id ?? state.imagePost?.id ?? null;
+    if (this.lastCommentsVideoId && activeWorkId !== this.lastCommentsVideoId) {
+      this.lastComments = [];
+      this.lastCommentsVideoId = null;
+    }
     this.lastState = state;
     return structuredClone(state);
   }
@@ -938,6 +994,21 @@ export class DouyinSession implements DouyinBrowserAdapter {
         await this.syncMuteOnPage(page, true);
       }
       if (focus) {
+        try {
+          const cdp = await this.getCdpSession(page);
+          const { targetInfo } = (await cdp.send('Target.getTargetInfo')) as { targetInfo: { targetId: string } };
+          const { windowId, bounds } = (await cdp.send('Browser.getWindowForTarget', {
+            targetId: targetInfo.targetId,
+          })) as { windowId: number; bounds: { windowState?: string } };
+          if (bounds?.windowState === 'minimized') {
+            await cdp.send('Browser.setWindowBounds', {
+              windowId,
+              bounds: { windowState: 'normal' },
+            });
+          }
+        } catch {
+          // Non-fatal: still attempt bringToFront
+        }
         await page.bringToFront().catch(() => {});
       }
       const state = ensureRecommend ? await this.ensureRecommendPlayer(page, signal) : await this.inspectPage(page);
@@ -1000,6 +1071,8 @@ export class DouyinSession implements DouyinBrowserAdapter {
       if (!targetUrl || !isValidDouyinWorkUrl(targetUrl)) {
         throw new Error('请提供有效的抖音公开作品链接（https://www.douyin.com/video/作品ID）。');
       }
+      this.lastComments = [];
+      this.lastCommentsVideoId = null;
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
       await sleep(1800, options.signal);
       if (this.settingsStore.get().switches.silentWatch) {
@@ -1035,6 +1108,8 @@ export class DouyinSession implements DouyinBrowserAdapter {
           }
           const afterSig = workSignature(latest);
           if (afterSig && afterSig !== beforeSig) {
+            this.lastComments = [];
+            this.lastCommentsVideoId = null;
             if (this.settingsStore.get().switches.silentWatch) {
               await this.syncMuteOnPage(page, true);
             }
@@ -1364,8 +1439,10 @@ export class DouyinSession implements DouyinBrowserAdapter {
         await this.closeCommentDrawerIfOpen(page, options.signal);
       }
 
+      const currentVideoId = state.video?.id ?? state.imagePost?.id ?? null;
       this.lastComments = comments;
-      return { videoId: state.video?.id ?? state.imagePost?.id ?? null, gate: state.gate, comments };
+      this.lastCommentsVideoId = currentVideoId;
+      return { videoId: currentVideoId, gate: state.gate, comments };
     }, options.signal);
   }
 
@@ -1961,8 +2038,8 @@ export class DouyinSession implements DouyinBrowserAdapter {
         { limit: maxCount, mentions: mentionTokens },
       );
 
-      const messages: DouyinChatMessage[] = rawMessages.map((m, idx) => ({
-        messageId: `msg:${createHash('sha256').update(`${options.contactName}\0${m.direction}\0${m.senderName}\0${m.text}\0${idx}`).digest('hex').slice(0, 24)}`,
+      const messages: DouyinChatMessage[] = rawMessages.map((m) => ({
+        messageId: computeChatMessageId(options.contactName, m),
         ...m,
       }));
       return { gate, found: true, messages };

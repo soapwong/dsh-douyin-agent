@@ -348,3 +348,63 @@ export function extractJsonObject<T>(rawText: string): T | null {
     return null;
   }
 }
+
+export function classifyLlmError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('invalid api key') ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('auth') ||
+    raw.includes('鉴权') ||
+    raw.includes('密钥无效')
+  ) {
+    return '模型鉴权失败（401/403），请检查 DSH 提供商 API Key 或登录状态。';
+  }
+  if (
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('quota') ||
+    lower.includes('too many requests') ||
+    raw.includes('限流')
+  ) {
+    return '模型请求触发限流或配额不足（429），请稍后重试或调整配额。';
+  }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('aborterror') ||
+    lower.includes('etimedout') ||
+    raw.includes('超时')
+  ) {
+    return '模型请求超时，请检查网络连接或切换响应更快的模型。';
+  }
+  if (
+    lower.includes('vision') ||
+    lower.includes('image') ||
+    lower.includes('modality') ||
+    lower.includes('multimodal') ||
+    raw.includes('不支持图像') ||
+    raw.includes('纯文本')
+  ) {
+    return '当前模型不支持图像输入（非视觉模型），请切换支持图像的多模态模型或使用纯文本模式。';
+  }
+  if (
+    lower.includes('json') ||
+    lower.includes('syntaxerror') ||
+    raw.includes('格式无效') ||
+    raw.includes('解析失败')
+  ) {
+    return '模型返回内容不是合法 JSON，无法解析观看决策。';
+  }
+  if (raw.includes('模型返回为空')) {
+    return raw;
+  }
+  return `模型调用失败：${raw.slice(0, 120) || '未知错误'}`;
+}

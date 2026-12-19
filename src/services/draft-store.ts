@@ -11,7 +11,7 @@ import type {
 } from '../types.js';
 import type { SettingsStore } from '../config/settings-store.js';
 import { writeFileAtomic } from '../config/paths.js';
-import { extractJsonObject, type LlmBridge } from './llm-bridge.js';
+import { classifyLlmError, extractJsonObject, type LlmBridge } from './llm-bridge.js';
 
 interface DraftsFileSchema {
   items: DraftItem[];
@@ -136,6 +136,7 @@ export class DraftStore {
     const style = this.settingsStore.get().draftStyle;
     let candidates: DraftCandidate[] = [];
     let modelUsed: string | undefined;
+    let fallbackReason: string | undefined;
 
     if (input.explicitCandidates && input.explicitCandidates.length > 0) {
       candidates = input.explicitCandidates
@@ -149,6 +150,7 @@ export class DraftStore {
       const generated = await this.generateWithModel(input, style);
       candidates = generated.candidates;
       modelUsed = generated.modelKey;
+      fallbackReason = generated.fallbackReason;
     }
 
     if (candidates.length === 0) {
@@ -174,6 +176,7 @@ export class DraftStore {
       createdAt: nowIso,
       updatedAt: nowIso,
       modelUsed,
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
 
     this.items.push(item);
@@ -184,7 +187,7 @@ export class DraftStore {
   private async generateWithModel(
     input: CreateDraftInput,
     style: DraftStyleSettings,
-  ): Promise<{ candidates: DraftCandidate[]; modelKey?: string }> {
+  ): Promise<{ candidates: DraftCandidate[]; modelKey?: string; fallbackReason?: string }> {
     const kindHint =
       input.kind === 'comment'
         ? '抖音公开视频评论草稿（最多 160 字，自然克制，不含 @ 他人、链接或隐私信息）'
@@ -244,8 +247,8 @@ export class DraftStore {
         candidates: [{ id: randomUUID().slice(0, 8), angle: '模型生成', text: cleanDraft(res.text, 240) }],
         modelKey: res.modelKey,
       };
-    } catch {
-      return { candidates: [] };
+    } catch (err) {
+      return { candidates: [], fallbackReason: classifyLlmError(err) };
     }
   }
 

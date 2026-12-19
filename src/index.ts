@@ -120,6 +120,7 @@ export async function apply(ctx: DshCordisContext, config: DouyinPluginConfig = 
     draftStore,
     reportService,
     storyboardService,
+    mediaService,
     commentService,
     chatShareService,
   });

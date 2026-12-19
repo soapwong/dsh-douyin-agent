@@ -1,6 +1,19 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { promisify } from 'node:util';
 import type { DiagnosticCheckItem, DiagnosticsReport, RuntimePaths } from '../types.js';
+
+const execFileAsync = promisify(execFile);
+
+async function probeBinary(command: string, args: string[]): Promise<boolean> {
+  try {
+    await execFileAsync(command, args, { timeout: 5_000, windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 import type { SettingsStore } from '../config/settings-store.js';
 import { isWithinScheduleWindows, type UsageLedger } from '../config/usage-ledger.js';
 import { detectBrowserExecutable } from '../browser/browser-finder.js';
@@ -241,6 +254,51 @@ export class DiagnosticsService {
         ? { steps: ['前往「公开评论」或「好友互动」核对未确认送达的收据，核对前不会自动重发。'] }
         : {}),
     });
+
+    // 8. Audio ASR backend availability probe when audioTranscribe is enabled
+    if (settings.switches.audioTranscribe) {
+      if (settings.media.backend === 'local-whisper') {
+        const whisperCmd = settings.media.whisperCommand?.trim() || 'whisper';
+        const [whisperOk, ffmpegOk] = await Promise.all([
+          probeBinary(whisperCmd, ['--help']),
+          probeBinary('ffmpeg', ['-version']),
+        ]);
+        const missing = [!whisperOk ? `whisper 命令（${whisperCmd}）` : '', !ffmpegOk ? 'ffmpeg' : ''].filter(Boolean);
+        checks.push({
+          id: 'audio-asr',
+          label: '音频转写后端可用性（本机 Whisper）',
+          status: missing.length === 0 ? 'pass' : 'warning',
+          code: missing.length === 0 ? 'ASR_LOCAL_READY' : 'ASR_LOCAL_MISSING',
+          message:
+            missing.length === 0
+              ? `本机 Whisper（${whisperCmd}）与 ffmpeg 均已就绪。`
+              : `已开启视频音轨转写，但未检测到：${missing.join('、')}。`,
+          ...(missing.length > 0
+            ? {
+                steps: [
+                  '请确认已安装 whisper CLI 与 ffmpeg 并加入系统 PATH，或在「音频与密钥」填写 whisper 绝对路径。',
+                ],
+              }
+            : {}),
+        });
+      } else {
+        const backend = settings.media.backend;
+        const cred = mediaStatus?.credentials[backend];
+        const keyReady = Boolean(cred?.configured);
+        checks.push({
+          id: 'audio-asr',
+          label: `音频转写后端可用性（${backend}）`,
+          status: keyReady ? 'pass' : 'warning',
+          code: keyReady ? 'ASR_CLOUD_READY' : 'ASR_CLOUD_KEY_MISSING',
+          message: keyReady
+            ? `已检测到 ${backend} 的 API Key（来源：${cred?.source === 'env' ? '环境变量' : '本机凭据文件'}）。`
+            : `已开启视频音轨转写，但尚未配置 ${backend} 的 API Key。`,
+          ...(!keyReady
+            ? { steps: ['请前往「设置 → 抖音助手 → 音频与密钥」保存对应后端的 API Key。'] }
+            : {}),
+        });
+      }
+    }
 
     const nowMs = Date.now();
     const report: DiagnosticsReport = {

@@ -172,7 +172,7 @@ export const DOUYIN_TOOL_SPECS: ToolSpec[] = [
     parameters: {
       type: 'object',
       properties: {
-        maxVideos: { type: 'integer', minimum: 1, maximum: 40, description: '本轮最多浏览作品数（默认使用设置值）。' },
+        maxVideos: { type: 'integer', minimum: 1, maximum: 200, description: '本轮最多浏览作品数（默认使用设置值）。' },
         ignoreWindow: { type: 'boolean', description: '手动触发时是否忽略允许时段检查，默认 false。' },
       },
       additionalProperties: false,
@@ -811,7 +811,7 @@ export function createDouyinToolDefinitions(deps: ToolRegistryDeps): DshToolDefi
             throw new Error('当前未识别到打开中的抖音作品，请先观察一条抖音视频再生成草稿。');
           }
           const kind = args.kind as DraftKind;
-          const comments = deps.getBrowser().getLastComments();
+          const comments = deps.getBrowser().getLastComments(work.videoId);
           let targetComment;
           if (kind === 'reply') {
             if (typeof args.targetCommentIndex === 'number' && comments[args.targetCommentIndex]) {

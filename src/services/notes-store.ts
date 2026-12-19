@@ -57,6 +57,9 @@ export function renderDouyinNoteMarkdown(record: StructuredNoteRecord): string {
   if (record.personalReflection.trim()) {
     lines.push('## 延伸思考', '', record.personalReflection.trim(), '');
   }
+  if (record.audioTranscript?.trim()) {
+    lines.push('## 音轨转写摘录', '', '> 以下内容为前数秒采样音轨的自动转写摘录，非完整视频字幕。', '', record.audioTranscript.trim(), '');
+  }
   return `${lines.join('\n').trimEnd()}\n`;
 }
 
@@ -95,6 +98,7 @@ export class NotesStore {
     visualHighlights?: string[];
     commentInsights?: string[];
     personalReflection?: string;
+    audioTranscript?: string;
     watchedSeconds?: number;
     durationSeconds?: number | null;
     now?: Date;
@@ -105,6 +109,7 @@ export class NotesStore {
     const existing = this.items.find((n) => n.videoId === input.videoId);
     const filePath = existing?.filePath || path.join(this.paths.notesDir, date, `${slug}.md`);
 
+    const cleanedTranscript = input.audioTranscript?.trim() || undefined;
     const record: StructuredNoteRecord = {
       id: existing?.id || `dn_${slug}`,
       videoId: input.videoId,
@@ -119,6 +124,7 @@ export class NotesStore {
       visualHighlights: (input.visualHighlights ?? []).map((s) => s.trim()).filter(Boolean),
       commentInsights: (input.commentInsights ?? []).map((s) => s.trim()).filter(Boolean),
       personalReflection: (input.personalReflection ?? '').trim(),
+      ...(cleanedTranscript ? { audioTranscript: cleanedTranscript } : {}),
       watchedSeconds: Number((input.watchedSeconds ?? 0).toFixed(1)),
       durationSeconds: input.durationSeconds ?? null,
       filePath,
@@ -154,5 +160,20 @@ export class NotesStore {
       ? fs.readFileSync(found.filePath, 'utf8')
       : renderDouyinNoteMarkdown(found);
     return { record: structuredClone(found), markdown };
+  }
+
+  deleteNote(id: string): boolean {
+    const idx = this.items.findIndex((n) => n.id === id || n.videoId === id);
+    if (idx < 0) return false;
+    const [removed] = this.items.splice(idx, 1);
+    this.saveIndex();
+    if (removed?.filePath) {
+      try {
+        if (fs.existsSync(removed.filePath)) fs.unlinkSync(removed.filePath);
+      } catch {
+        // Ignore file unlink errors after index deletion
+      }
+    }
+    return true;
   }
 }

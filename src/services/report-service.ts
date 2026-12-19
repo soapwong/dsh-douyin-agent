@@ -69,7 +69,8 @@ function buildReportMarkdown(options: {
   if (archived.length > 0) {
     lines.push('## 已沉淀结构化笔记', '');
     for (const n of archived) {
-      lines.push(`- **${n.title}**（${n.author}）→ \`${n.filePath}\``);
+      lines.push(`- **${n.title}**（${n.author} · 笔记编号：\`${n.id}\`）`);
+      if (n.summary) lines.push(`  - 摘要：${n.summary.slice(0, 140)}`);
       if (n.keyTakeaways[0]) lines.push(`  - 要点：${n.keyTakeaways[0]}`);
     }
     lines.push('');

@@ -339,6 +339,7 @@ export interface StructuredNoteRecord {
   visualHighlights: string[];
   commentInsights: string[];
   personalReflection: string;
+  audioTranscript?: string;
   watchedSeconds: number;
   durationSeconds: number | null;
   filePath: string;
@@ -369,6 +370,7 @@ export interface DraftItem {
   createdAt: string;
   updatedAt: string;
   modelUsed?: string;
+  fallbackReason?: string;
   notes?: string;
 }
 
@@ -390,6 +392,29 @@ export interface DailyUsageSnapshot {
       totalTokens: number;
     }
   >;
+}
+
+export interface WatchEventItem {
+  id: string;
+  timestamp: string;
+  kind: 'phase' | 'decision' | 'skip' | 'error' | 'note' | 'draft' | 'audio';
+  phase?: string;
+  videoId?: string;
+  title?: string;
+  message: string;
+  noteId?: string;
+}
+
+export interface WatchEngineState {
+  running: boolean;
+  schedulerActive: boolean;
+  currentRun: WatchRunSummary | null;
+  lastRun: WatchRunSummary | null;
+  blockedReason: string;
+  nextCheckAt: string | null;
+  currentPhase?: string;
+  currentWork?: { videoId?: string; title?: string; author?: string; url?: string } | null;
+  recentEvents?: WatchEventItem[];
 }
 
 export interface WatchRunSummary {

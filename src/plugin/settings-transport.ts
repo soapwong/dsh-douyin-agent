@@ -31,10 +31,11 @@ export const SETTINGS_RPC_CHANNEL = '/douyin-agent-settings';
 export const CSRF_HEADER = 'x-douyin-csrf-token';
 const MAX_BODY_BYTES = 262_144;
 
-const GET_ROUTES = new Set(['/state', '/notes/read', '/reports/read']);
+const GET_ROUTES = new Set(['/state', '/notes', '/notes/read', '/reports/read']);
 const POST_ROUTES = new Set([
   '/settings/update',
   '/models/refresh',
+  '/models/test',
   '/persona/save',
   '/memory/remember',
   '/memory/delete',
@@ -43,6 +44,8 @@ const POST_ROUTES = new Set([
   '/watch/start',
   '/watch/stop',
   '/watch/clear-block',
+  '/notes/list',
+  '/notes/delete',
   '/drafts/generate',
   '/drafts/update',
   '/drafts/delete',
@@ -123,11 +126,60 @@ export class SettingsApiController {
     try {
       if (options.method === 'GET' && pathname === '/state') {
         const settings = this.deps.settingsStore.get();
-        const [browserState, modelCatalog] = await Promise.all([
-          this.deps.getBrowser().getState(signal),
-          this.deps.llmBridge.getCatalog(signal),
-        ]);
+        const browser = this.deps.getBrowser();
+        const cachedState = browser.getLastState?.() ?? null;
+        const browserState = browser.isOpen()
+          ? (cachedState ?? {
+              browserOpen: true,
+              url: '',
+              pageTitle: '',
+              pageKind: 'unknown' as const,
+              video: null,
+              imagePost: null,
+              liveRoomId: null,
+              searchResults: [],
+              gate: { loginRequired: false, verificationRequired: false, privateChatVisible: false },
+              unsupportedPage: false,
+              observedAt: new Date().toISOString(),
+            })
+          : {
+              browserOpen: false,
+              url: '',
+              pageTitle: '',
+              pageKind: 'unknown' as const,
+              video: null,
+              imagePost: null,
+              liveRoomId: null,
+              searchResults: cachedState?.searchResults ?? [],
+              gate: { loginRequired: false, verificationRequired: false, privateChatVisible: false },
+              unsupportedPage: false,
+              observedAt: cachedState?.observedAt ?? new Date().toISOString(),
+            };
+        const modelCatalog = await this.deps.llmBridge.getCatalog(signal);
         const today = shanghaiDateString();
+        const commentState = this.deps.commentService.state();
+        const friendState = this.deps.chatShareService.state();
+        const watchState = this.deps.watchEngine.state();
+        const profileInitialized = Boolean(
+          (cachedState as { profileInitialized?: boolean } | null)?.profileInitialized ??
+            browser.isProfileInitialized?.() ??
+            false,
+        );
+        const pendingReceipts =
+          (commentState.needsReview?.length ?? 0) +
+          (friendState.shareNeedsReview?.length ?? 0);
+        const readiness = {
+          browserReady: Boolean(
+            browserState.browserOpen &&
+              !browserState.gate.loginRequired &&
+              !browserState.gate.verificationRequired,
+          ),
+          profileInitialized,
+          modelConfigured: Boolean(modelCatalog.configured),
+          supportsImages: modelCatalog.supportsImages,
+          blockedReason: watchState.blockedReason || browserState.gate.message || null,
+          pendingReceipts,
+        };
         return {
           status: 200,
           body: {
@@ -136,12 +188,13 @@ export class SettingsApiController {
             settings,
             browser: browserState,
             modelCatalog,
+            readiness,
             persona: this.deps.personaStore.snapshot(20),
             memories: this.deps.memoryStore.recall(undefined, 20),
             media: this.deps.mediaService.status(),
-            autoComments: this.deps.commentService.state(),
-            friends: this.deps.chatShareService.state(),
-            watch: this.deps.watchEngine.state(),
+            autoComments: commentState,
+            friends: friendState,
+            watch: watchState,
             scheduleWindow: isWithinScheduleWindows(settings.schedule),
             quota: this.deps.ledger.checkQuota(settings.schedule),
             usage: {
@@ -156,6 +209,26 @@ export class SettingsApiController {
             },
           },
         };
+      }
+
+      if (options.method === 'GET' && pathname === '/notes') {
+        const query = parsedUrl.searchParams.get('query') || undefined;
+        const tag = parsedUrl.searchParams.get('tag') || undefined;
+        const date = parsedUrl.searchParams.get('date') || undefined;
+        const limitRaw = parsedUrl.searchParams.get('limit');
+        const limit = limitRaw && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+        const listFn = this.deps.notesStore.list.bind(this.deps.notesStore) as (opts: {
+          query?: string;
+          tag?: string;
+          date?: string;
+          limit?: number;
+        }) => ReturnType<typeof this.deps.notesStore.list>;
+        let notes = listFn({ query, tag, date, limit });
+        if (tag && tag.trim()) {
+          const needle = tag.trim().replace(/^#/, '').toLowerCase();
+          notes = notes.filter((n) => n.tags.some((t) => t.toLowerCase() === needle || t.toLowerCase().includes(needle)));
+        }
+        return { status: 200, body: { count: notes.length, notes } };
       }
 
       if (options.method === 'GET' && pathname === '/notes/read') {
@@ -191,6 +264,57 @@ export class SettingsApiController {
         return { status: 200, body: { modelCatalog } };
       }
 
+      if (pathname === '/models/test') {
+        const provider = typeof input.provider === 'string' && input.provider.trim() ? input.provider.trim() : undefined;
+        const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+        const route = this.deps.llmBridge.resolveRoute({ provider, model });
+        if (!route.provider || !route.model) {
+          return {
+            status: 200,
+            body: { ok: false, provider: route.provider, model: route.model, error: '尚未选择模型提供商或模型名称。' },
+          };
+        }
+        const started = Date.now();
+        const probeController = new AbortController();
+        const timeoutId = setTimeout(() => probeController.abort(new Error('模型连通性探测超时（20秒）。')), 20_000);
+        const onOuterAbort = () => probeController.abort(signal?.reason);
+        signal?.addEventListener('abort', onOuterAbort, { once: true });
+        try {
+          const probe = await this.deps.llmBridge.generateText({
+            system: '你是连通性探测助手，只需简短回复 OK。',
+            prompt: '请回复 OK',
+            maxTokens: 16,
+            overrideRoute: { provider: route.provider, model: route.model },
+            signal: probeController.signal,
+          });
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              provider: route.provider,
+              model: route.model,
+              modelKey: probe.modelKey,
+              latencyMs: Date.now() - started,
+              reply: probe.text.slice(0, 80),
+            },
+          };
+        } catch (err) {
+          return {
+            status: 200,
+            body: {
+              ok: false,
+              provider: route.provider,
+              model: route.model,
+              latencyMs: Date.now() - started,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          };
+        } finally {
+          clearTimeout(timeoutId);
+          signal?.removeEventListener('abort', onOuterAbort);
+        }
+      }
+
       if (pathname === '/persona/save') {
         const md = typeof input.roleCardMarkdown === 'string' ? input.roleCardMarkdown : '';
         const saved = this.deps.personaStore.saveRoleCard(md);
@@ -222,19 +346,30 @@ export class SettingsApiController {
 
       if (pathname === '/browser/open') {
         this.deps.settingsStore.assertFeatureEnabled('browserControl', '浏览器观察控制');
-        return { status: 200, body: await this.deps.getBrowser().openBrowser(signal) };
+        const res = await this.deps.getBrowser().openBrowser(signal);
+        if (!res.state.gate.loginRequired && !res.state.gate.verificationRequired) {
+          this.deps.watchEngine.clearBlock?.();
+        }
+        return { status: 200, body: res };
       }
 
       if (pathname === '/watch/start') {
         const maxVideos = typeof input.maxVideos === 'number' ? input.maxVideos : undefined;
         const ignoreWindow = input.ignoreWindow === true;
-        const run = await this.deps.watchEngine.runOnce({
-          trigger: 'manual',
+        const opts = {
+          trigger: 'manual' as const,
           maxVideos,
           ignoreWindow,
-          signal,
-        });
-        return { status: 200, body: { run } };
+        };
+        const engine = this.deps.watchEngine as unknown as {
+          startBackground?: (o: typeof opts) => unknown;
+        };
+        if (typeof engine.startBackground === 'function') {
+          engine.startBackground(opts);
+        } else {
+          void this.deps.watchEngine.runOnce(opts).catch(() => {});
+        }
+        return { status: 200, body: { ok: true, watch: this.deps.watchEngine.state() } };
       }
 
       if (pathname === '/watch/stop') {
@@ -242,8 +377,61 @@ export class SettingsApiController {
       }
 
       if (pathname === '/watch/clear-block') {
+        const browser = this.deps.getBrowser();
+        const state = await browser.getState(signal);
+        if (state.gate.loginRequired || state.gate.verificationRequired) {
+          return {
+            status: 200,
+            body: {
+              cleared: false,
+              browser: state,
+              watch: this.deps.watchEngine.state(),
+              message: state.gate.message || '当前仍检测到登录或安全验证，请在专用浏览器窗口手动完成后重试。',
+            },
+          };
+        }
+        if (this.deps.settingsStore.get().switches.silentWatch) {
+          await browser.applySilentMode(true, { minimizeWindow: true, signal }).catch(() => {});
+        }
         this.deps.watchEngine.clearBlock();
-        return { status: 200, body: { watch: this.deps.watchEngine.state() } };
+        return {
+          status: 200,
+          body: {
+            cleared: true,
+            browser: state,
+            watch: this.deps.watchEngine.state(),
+          },
+        };
+      }
+
+      if (pathname === '/notes/list') {
+        const query = typeof input.query === 'string' && input.query.trim() ? input.query.trim() : undefined;
+        const tag = typeof input.tag === 'string' && input.tag.trim() ? input.tag.trim() : undefined;
+        const date = typeof input.date === 'string' && input.date.trim() ? input.date.trim() : undefined;
+        const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) ? input.limit : undefined;
+        const listFn = this.deps.notesStore.list.bind(this.deps.notesStore) as (opts: {
+          query?: string;
+          tag?: string;
+          date?: string;
+          limit?: number;
+        }) => ReturnType<typeof this.deps.notesStore.list>;
+        let notes = listFn({ query, tag, date, limit });
+        if (tag) {
+          const needle = tag.replace(/^#/, '').toLowerCase();
+          notes = notes.filter((n) => n.tags.some((t) => t.toLowerCase() === needle || t.toLowerCase().includes(needle)));
+        }
+        return { status: 200, body: { count: notes.length, notes } };
+      }
+
+      if (pathname === '/notes/delete') {
+        const id = typeof input.id === 'string' ? input.id.trim() : '';
+        if (!id) return { status: 400, body: { error: '缺少笔记 id。' } };
+        const store = this.deps.notesStore as unknown as { deleteNote?: (noteId: string) => boolean };
+        if (typeof store.deleteNote !== 'function') {
+          return { status: 400, body: { error: '当前笔记存储未实现删除功能。' } };
+        }
+        const deleted = store.deleteNote(id);
+        return { status: 200, body: { deleted: Boolean(deleted) } };
       }
 
       if (pathname === '/drafts/generate') {
@@ -251,12 +439,30 @@ export class SettingsApiController {
         if (!['comment', 'reply', 'share'].includes(kind)) {
           return { status: 400, body: { error: '无效的草稿类型。' } };
         }
-        const st = this.deps.getBrowser().getLastState();
+        const browser = this.deps.getBrowser();
+        const st = browser.getLastState();
         const videoId = st?.video?.id ?? st?.imagePost?.id;
         if (!st || !videoId) {
           return { status: 400, body: { error: '当前专用浏览器未识别到正在观看的抖音作品，请先打开或观察一条视频。' } };
         }
-        const comments = this.deps.getBrowser().getLastComments();
+        const comments = browser.getLastComments(videoId);
+        let frames: Awaited<ReturnType<typeof browser.captureScreenshot>>['frames'] = [];
+        if (
+          browser.isOpen() &&
+          !st.gate.loginRequired &&
+          !st.gate.verificationRequired &&
+          !st.gate.privateChatVisible
+        ) {
+          const shot = await browser.captureScreenshot(signal).catch(() => null);
+          if (
+            shot &&
+            !shot.state.gate.loginRequired &&
+            !shot.state.gate.verificationRequired &&
+            !shot.state.gate.privateChatVisible
+          ) {
+            frames = shot.frames;
+          }
+        }
         const draft = await this.deps.draftStore.createDraft({
           kind,
           video: {
@@ -267,6 +473,7 @@ export class SettingsApiController {
             tags: st.video?.tags ?? [],
             comments,
           },
+          frames: frames.length > 0 ? frames : undefined,
           targetComment:
             kind === 'reply' && typeof input.targetCommentText === 'string' && input.targetCommentText.trim()
               ? { commentId: 'ui', author: '评论用户', content: input.targetCommentText.trim() }
